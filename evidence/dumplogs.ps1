@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 Dingtaiqi
+﻿# SPDX-FileCopyrightText: 2026 Dingtaiqi
 # SPDX-License-Identifier: Apache-2.0
 #
 # dumplogs.ps1 - decode HKLM\Software\NVMeoFProbe\nvtcpk_log and nvmeofnd2_log.
