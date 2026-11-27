@@ -88,7 +88,8 @@ typedef struct {
     uint8_t  flags;       /* +1                                    */
     uint8_t  hlen;        /* +2  header length, header included    */
     uint8_t  pdo;         /* +3  padding / data offset             */
-    uint32_t plen;        /* +4  payload length, little-endian     */
+    uint32_t plen;        /* +4  little-endian length field.
+                           * Legacy uses payload bytes. Standard NVMe/TCP uses total PDU bytes. */
 } NVMEOF_TCP_HDR;
 
 static void nvmeofTcpReadHdr(const uint8_t* p, NVMEOF_TCP_HDR* h)

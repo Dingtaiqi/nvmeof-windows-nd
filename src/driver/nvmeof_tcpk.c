@@ -128,6 +128,8 @@
 
 /* Send side: one outgoing PDU (a capsule or one H2CData) at a time. */
 #define NVMEOF_TCPK_BUF_BYTES      (NVMEOF_TCP_CCMD_HDR_LEN + 256u + NVMEOF_TCPK_DATA_PDU_MAX)
+/* Standard R2T permits an entire command in one PDU when MAXH2CDATA allows it. */
+#define NVMEOF_TCPK_STD_BUF_BYTES  (NVMEOF_TCPK_IO_MAX + 128u)
 
 /* Receive side: one WHOLE command's response stream - k C2HData PDUs of
  * 24+chunk(+pad) plus the 24-byte CapsuleResp - so a read command can land in
@@ -606,6 +608,7 @@ typedef struct _NVMEOF_TCPK_CONN {
     ULONG                     bytesOut;
     NVMEOF_TCPK_ASYNC         async;       /* one event, initialised once       */
     PVOID                     pduBuf;      /* non-paged, outbound PDU complete  */
+    ULONG                     pduCapacity;
     PMDL                      pduMdl;
     PVOID                     rspBuf;      /* non-paged, inbound PDU, staged    */
     PMDL                      rspMdl;
@@ -969,7 +972,7 @@ static NTSTATUS NvtcpkSend(PNVMEOF_TCPK_CONN c, ULONG len)
     ULONG mdlBytes;
     const WSK_PROVIDER_CONNECTION_DISPATCH* d;
 
-    if (len == 0 || len > NVMEOF_TCPK_BUF_BYTES) {
+    if (len == 0 || len > c->pduCapacity) {
         return STATUS_INVALID_PARAMETER;
     }
     /* The MDL handed to WskSend must describe the buffer this file allocated and
@@ -988,7 +991,7 @@ static NTSTATUS NvtcpkSend(PNVMEOF_TCPK_CONN c, ULONG len)
             IoFreeMdl(c->pduMdl);
             c->pduMdl = NULL;
         }
-        c->pduMdl = IoAllocateMdl(c->pduBuf, NVMEOF_TCPK_BUF_BYTES, FALSE, FALSE, NULL);
+        c->pduMdl = IoAllocateMdl(c->pduBuf, c->pduCapacity, FALSE, FALSE, NULL);
         if (c->pduMdl == NULL) {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -1017,7 +1020,7 @@ static NTSTATUS NvtcpkSend(PNVMEOF_TCPK_CONN c, ULONG len)
         NvtcpkLogF("  send #%u len=%u off=%u mdlBytes=%u bufferBytes=%u irql=%u t=%ums"
                    " callSt=0x%08X irpSt=0x%08X info=%u irpOut=%u",
                    g_sendSeen, len, (unsigned)buf.Offset, mdlBytes,
-                   (unsigned)NVMEOF_TCPK_BUF_BYTES, (unsigned)KeGetCurrentIrql(),
+                   (unsigned)c->pduCapacity, (unsigned)KeGetCurrentIrql(),
                    NvtcpkNowMs(), (unsigned)callSt, (unsigned)c->async.status,
                    (unsigned)c->async.info, (unsigned)(allocNow - freeNow));
     }
@@ -1284,7 +1287,7 @@ static NTSTATUS NvtcpkStdSendData(PNVMEOF_TCPK_CONN c, USHORT cid, USHORT tag,
     PUCHAR buf = c->pduBuf;
     ULONG offset = start;
     ULONG end = start + length;
-    ULONG maxData = min(c->maxH2c, NVMEOF_TCPK_DATA_PDU_MAX);
+    ULONG maxData = min(c->maxH2c, NVMEOF_TCPK_IO_MAX);
     while (offset != end) {
         ULONG bytes = min(maxData, end - offset);
         UCHAR flags = bytes == end - offset ? NVMEOF_TCP_DATA_LAST : 0;
@@ -1593,21 +1596,22 @@ static NTSTATUS NvtcpkOpen(WSK_REGISTRATION* reg, WSK_PROVIDER_NPI* provider,
     c->remote.sin_port = RtlUshortByteSwap(port);
     c->remote.sin_addr.S_un.S_addr = ipv4NetworkOrder;
 
-    c->pduBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, NVMEOF_TCPK_BUF_BYTES, NVMEOF_TCPK_TAG);
+    c->pduCapacity = c->standard ? NVMEOF_TCPK_STD_BUF_BYTES : NVMEOF_TCPK_BUF_BYTES;
+    c->pduBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, c->pduCapacity, NVMEOF_TCPK_TAG);
     c->rspBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, NVMEOF_TCPK_RSP_BYTES, NVMEOF_TCPK_TAG);
     if (c->pduBuf == NULL || c->rspBuf == NULL) {
         NvtcpkLogF("NvtcpOpen: no non-paged pool for the PDU buffers");
         st = STATUS_INSUFFICIENT_RESOURCES;
         goto fail_free;
     }
-    RtlZeroMemory(c->pduBuf, NVMEOF_TCPK_BUF_BYTES);
+    RtlZeroMemory(c->pduBuf, c->pduCapacity);
     RtlZeroMemory(c->rspBuf, NVMEOF_TCPK_RSP_BYTES);
 
     /* Both buffers are non-paged pool, so MmBuildMdlForNonPagedPool is the
      * documented way to describe them and the pages are already resident: no
      * MmProbeAndLockPages and no __try needed, which also matters because this
      * code can run at DISPATCH_LEVEL where probing is not allowed. */
-    c->pduMdl = IoAllocateMdl(c->pduBuf, NVMEOF_TCPK_BUF_BYTES, FALSE, FALSE, NULL);
+    c->pduMdl = IoAllocateMdl(c->pduBuf, c->pduCapacity, FALSE, FALSE, NULL);
     c->rspMdl = IoAllocateMdl(c->rspBuf, NVMEOF_TCPK_RSP_BYTES, FALSE, FALSE, NULL);
     if (c->pduMdl == NULL || c->rspMdl == NULL) {
         NvtcpkLogF("NvtcpOpen: IoAllocateMdl failed");
@@ -1826,7 +1830,7 @@ NTSTATUS NvtcpClose(_In_ PVOID conn)
         c->immortal = TRUE;
         NvtcpkLogF("!! NvtcpClose: connection %p was poisoned by a timeout; its socket and"
                    " buffers are deliberately leaked (%u bytes held). Reboot or let the peer"
-                   " time out: do not free it", c, (unsigned)(NVMEOF_TCPK_BUF_BYTES + NVMEOF_TCPK_RSP_BYTES));
+                   " time out: do not free it", c, (unsigned)(c->pduCapacity + NVMEOF_TCPK_RSP_BYTES));
         NvtcpkLogFlush();
         NvtcpkTraceValue(L"nvtcpk_poisoned", (ULONG)InterlockedCompareExchange(&g_poisonCount, 0, 0));
         NvtcpkDropRef(c);
