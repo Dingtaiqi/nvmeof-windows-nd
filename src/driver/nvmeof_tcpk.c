@@ -1344,13 +1344,14 @@ static NTSTATUS NvtcpkStdComplete(PNVMEOF_TCPK_CONN c, NVTCPK_STD_TRANSFER* tran
                                   ULONG count)
 {
     const UCHAR* rsp = c->rspBuf;
+    const USHORT firstCid = transfers[0].command->cid;
     ULONG pending = count;
     while (pending != 0) {
         NVMEOF_TCP_HDR hdr;
-        ULONG offset, length;
+        ULONG offset, length, index;
         USHORT cid;
         NVTCPK_CMD* cmd;
-        NVTCPK_STD_TRANSFER* transfer = NULL;
+        NVTCPK_STD_TRANSFER* transfer;
         NTSTATUS st = NvtcpkRecv(c, 0, NVMEOF_TCP_DATA_HDR_LEN);
         if (!NT_SUCCESS(st)) return st;
         nvmeofTcpReadHdr(rsp, &hdr);
@@ -1360,14 +1361,12 @@ static NTSTATUS NvtcpkStdComplete(PNVMEOF_TCPK_CONN c, NVTCPK_STD_TRANSFER* tran
             return STATUS_INVALID_NETWORK_RESPONSE;
         }
         cid = nvmeof_rd16(rsp + (hdr.type == NVMEOF_TCP_CAPSULERESP ? 20 : 8));
-        for (ULONG i = 0; i < count; i++) {
-            if (transfers[i].command->cid == cid && !transfers[i].command->done) {
-                transfer = &transfers[i];
-                break;
-            }
-        }
-        if (transfer == NULL) return STATUS_INVALID_NETWORK_RESPONSE;
+        /* The exchange submits consecutive CIDs, which may wrap at 65535. */
+        index = (USHORT)(cid - firstCid);
+        if (index >= count) return STATUS_INVALID_NETWORK_RESPONSE;
+        transfer = &transfers[index];
         cmd = transfer->command;
+        if (cmd->done) return STATUS_INVALID_NETWORK_RESPONSE;
 
         if (hdr.type == NVMEOF_TCP_CAPSULERESP) {
             if (hdr.pdo != 0 || hdr.plen != hdr.hlen || hdr.flags != 0) {
@@ -2810,6 +2809,10 @@ NTSTATUS NvtcpkBatch(PVOID conn, NVTCPK_CMD* cmds, ULONG n)
     if (c->poisoned) {
         NvtcpkDropRef(c);
         return STATUS_DEVICE_NOT_READY;
+    }
+    if (!c->standard && n > NVMEOF_TCPK_LEGACY_BATCH_MAX) {
+        NvtcpkDropRef(c);
+        return STATUS_INVALID_PARAMETER;
     }
     if (!c->standard && (c->broken || c->needReconnect)) {
         NvtcpkLogF("batch: connection %p is out of step; the caller will use the"

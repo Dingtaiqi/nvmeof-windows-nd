@@ -140,7 +140,7 @@
 #define NVMEOFND_MAX_PENDING  64
 #define NVMEOFND_QUEUE_DEPTH  32u
 #define NVMEOFND_MAX_QUEUES   8u
-#define NVMEOFND_MAX_PIPELINE 8u
+#define NVMEOFND_MAX_PIPELINE NVMEOF_TCPK_BATCH_MAX
 
 // The worker waits with a timeout rather than forever, so a stop request can
 // never leave a thread parked on an event that nobody will signal.
@@ -906,6 +906,7 @@ static VOID NvmeofndRefreshDepth(PNVMEOFND_ENGINE Eng)
     }
     Eng->DepthCheckedAt = now;
     d = NvmeofndReadDepth();
+    if (!Eng->Standard) d = min(d, NVMEOF_TCPK_LEGACY_BATCH_MAX);
     if (d != Eng->PipeDepth) {
         NvmeofndLogF("pipeline depth changed live: %u -> %u", Eng->PipeDepth, d);
         Eng->PipeDepth = d;

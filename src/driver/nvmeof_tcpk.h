@@ -110,7 +110,8 @@ NTSTATUS NvtcpIdentify(_In_ PVOID conn, _In_ UINT8 cns, _In_ UINT32 nsid,
  * and match responses by CID. A completed entry remains marked done if a later
  * entry fails. A standard queue can reconnect before sending a new batch.
  */
-#define NVMEOF_TCPK_BATCH_MAX       8u
+#define NVMEOF_TCPK_LEGACY_BATCH_MAX 8u
+#define NVMEOF_TCPK_BATCH_MAX       32u
 
 typedef struct _NVTCPK_CMD {
     UINT8   opcode;

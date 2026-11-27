@@ -125,6 +125,19 @@ Reusing a WSK IRP at the same depth changed 64 KiB QD32 writes from 545.5 to 610
 
 A separate Windows Performance Recorder sample of the reuse build at 64 KiB QD32 recorded 496.1 MiB/s. Context switches attributed 16.5 CPU seconds to .NET native image compilation over 19.4 seconds on the two-vCPU guest. Sampled driver CPU time was concentrated in memcpy. These observations guide subsequent profiling. The throughput comparison uses uninstrumented runs. [Microsoft Windows Performance Recorder](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/wpr-command-line-options)
 
+### Thirty-two-command pipeline
+
+The same signed Windows binary ran at pipeline limits of 32 and 8 on one guest after .NET native image compilation finished. The 20-second cases shared the same one-job fio workload, normal process priority, VirtIO path and namespace. The driver reached 32 commands in a batch. The Windows and independent native Linux CRC32C checks passed after each run.
+
+| QD32 workload | Windows depth 8 MiB/s | Windows depth 32 MiB/s | Native Linux one I/O queue MiB/s |
+|---|---:|---:|---:|
+| 4 KiB read | 165.2 | 200.5 | 490.2 |
+| 4 KiB write | 174.8 | 227.7 | 512.5 |
+| 64 KiB read | 1,199.8 | 1,214.6 | 2,288.1 |
+| 64 KiB write | 609.0 | 620.6 | 1,638.3 |
+
+At 4 KiB QD32 the larger pipeline improved reads by 21.4% and writes by 30.3%. Windows p99 changed from 1.090 to 1.036 ms for reads, and from 0.930 to 0.815 ms for writes. With one Linux I/O queue the respective p99 latencies were 0.473 and 0.477 ms.
+
 ### Extended data verification
 
 The repeat-verification runner completed 95 rounds in 60.49 seconds using 64 KiB blocks and QD8 on Windows. Each round wrote and checked 32 MiB of CRC32C data. Native Linux then verified the final 32 MiB independently. The runner checks the scratch disk path and number before each round and writes progress to `fio-verify-rounds.jsonl`.
