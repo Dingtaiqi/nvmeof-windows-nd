@@ -115,6 +115,16 @@ The `7426089` driver measured with `nvmeofnd_pipelinedepth=8` reached a peak bat
 
 The 4 KiB QD32 p99 was 1.09 ms for reads and 0.94 ms for writes, compared with 1.04 and 0.96 ms on Linux. The 1 MiB QD8 read result was lower in this run. This comparison uses one run per profile.
 
+### Single I/O connection baseline
+
+The earlier Linux runs requested two I/O queues. A 30-second-per-case native run with one requested I/O queue reported two controller queues in sysfs, one admin and one I/O. The Windows lab guests were powered off during the native run. The 4 KiB QD32 result was 490.2 MiB/s read and 512.5 MiB/s write. The eight-command Windows measurements correspond to 33.1% and 34.2% of this native sample. At 1 MiB QD32 they correspond to 84.3% read and 90.7% write. Results from the two native configurations are tracked independently.
+
+### Windows transport experiments
+
+Reusing a WSK IRP at the same depth changed 64 KiB QD32 writes from 545.5 to 610.9 MiB/s and 4 KiB QD32 reads from 162.2 to 146.1 MiB/s in one matrix. The variant that also read ahead when receiving PDUs reached 1,921.4 MiB/s on 1 MiB QD8 reads, and its 64 KiB and most 1 MiB writes were slower than the reuse-only measurements. Both candidates passed the Windows and independent Linux CRC32C checks.
+
+A separate Windows Performance Recorder sample of the reuse build at 64 KiB QD32 recorded 496.1 MiB/s. Context switches attributed 16.5 CPU seconds to .NET native image compilation over 19.4 seconds on the two-vCPU guest. Sampled driver CPU time was concentrated in memcpy. These observations guide subsequent profiling. The throughput comparison uses uninstrumented runs. [Microsoft Windows Performance Recorder](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/wpr-command-line-options)
+
 ### Extended data verification
 
 The repeat-verification runner completed 95 rounds in 60.49 seconds using 64 KiB blocks and QD8 on Windows. Each round wrote and checked 32 MiB of CRC32C data. Native Linux then verified the final 32 MiB independently. The runner checks the scratch disk path and number before each round and writes progress to `fio-verify-rounds.jsonl`.
@@ -137,6 +147,7 @@ Two further controlled tests dropped the I/O socket's return traffic and then al
 6. On the Windows VM, run `tools\run_nvmetcp_bench.ps1 -DiskSpd <diskspd.exe> -OutputDirectory <new-result-directory> -Seconds 10` from an elevated shell at normal process priority. If launching through Task Scheduler, set priority 4. Use the x64 release of Microsoft DiskSpd. Add `-Fio <fio.exe> -VerifyBlockSize 1m` to verify 32 MiB after the performance run. Supply `-Fio` with no `-DiskSpd` to run the matrix with `windowsaio` and save fio JSON. Keep the benchmark output, launcher priority and driver settings from each run. [Microsoft DiskSpd releases](https://github.com/microsoft/diskspd/releases)
 7. Alternate runs on the two clients with the same namespace contents and host load. Run `python tools/compare_nvmetcp_bench.py --linux <fio-directory> --windows <windows-directory>` for throughput, IOPS and p99 latency per workload. Add `--windows-fio` for a Windows fio directory. Pass either directory flag again to aggregate several runs by median. Record the block size, effective queue depth, durability flags and number of client workers.
 8. To compare multiple workers, pass the job count as the fourth argument to the Linux runner and add `-Jobs <count>` with `-Fio` on Windows. Both split the scratch namespace into equally sized regions and record group statistics. Queue depth in the CSV is per job.
+   Pass `1` as the fifth argument to use one native I/O queue, matching the standard Windows transport. `connection.txt` records the requested queue count, target and the kernel's controller queue count when available. The sixth argument selects the TCP port.
 9. For a short protocol trace, capture the isolated Ethernet tap with `tcpdump -i <tap> -s 1024 -w <capture.pcap> 'host <client-ip> and tcp port 4420'`. Run `python tools/observe_nvmetcp_pcap.py <capture.pcap> --client <client-ip> --target <lab-ip>`. The summary counts visible command, R2T and H2CData headers at TCP payload boundaries. Use `--sector-bytes 512` for a scratch namespace with 512-byte logical blocks.
 10. For extended data verification, add `-VerifyMinutes <minutes>` with `-Fio` on Windows. Keep `fio-verify-rounds.jsonl` and the final `fio-verify.json`. Each successful round records the elapsed time, verification block size and actual bytes written and read.
 

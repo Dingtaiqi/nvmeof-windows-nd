@@ -6,14 +6,18 @@
 set -euo pipefail
 shopt -s nullglob
 
-if [[ $# -lt 3 || $# -gt 4 || ! "$3" =~ ^[1-9][0-9]*$ || ! "${4:-1}" =~ ^[1248]$ ]]; then
-    echo "Usage: sudo $0 target-ip result-directory seconds-per-case [jobs: 1|2|4|8]" >&2
+if [[ $# -lt 3 || $# -gt 6 || ! "$3" =~ ^[1-9][0-9]*$ || ! "${4:-1}" =~ ^[1248]$ ||
+      ! "${5:-2}" =~ ^[1-9][0-9]?$ || ! "${6:-4420}" =~ ^[1-9][0-9]{0,4}$ ]] ||
+      (( ${5:-2} > 64 || ${6:-4420} > 65535 )); then
+    echo "Usage: sudo $0 target-ip result-directory seconds-per-case [jobs: 1|2|4|8] [io-queues: 1..64] [port]" >&2
     exit 2
 fi
 target=$1
 output=$2
 duration=$3
 jobs=${4:-1}
+io_queues=${5:-2}
+port=${6:-4420}
 span_mib=$((512 / jobs))
 nqn=nqn.2026-11.dev.ree:nvmetcp-perf
 
@@ -35,7 +39,7 @@ for path in /sys/class/nvme/nvme*; do
 done
 mkdir -- "$output"
 modprobe nvme-tcp
-nvme connect -t tcp -a "$target" -s 4420 -n "$nqn" -i 2 -Q 64
+nvme connect -t tcp -a "$target" -s "$port" -n "$nqn" -i "$io_queues" -Q 64
 trap 'nvme disconnect -n "$nqn" >/dev/null' EXIT
 udevadm settle
 ctrl=$(find_controller)
@@ -44,7 +48,7 @@ if [[ -z "$ctrl" || "$(cat "$ctrl/transport")" != tcp ]]; then
     exit 1
 fi
 address=$(cat "$ctrl/address")
-if [[ ",$address," != *",traddr=$target,"* || ",$address," != *",trsvcid=4420,"* ]]; then
+if [[ ",$address," != *",traddr=$target,"* || ",$address," != *",trsvcid=$port,"* ]]; then
     echo "The controller address differs from the benchmark target." >&2
     exit 1
 fi
@@ -57,6 +61,10 @@ fi
 
 nvme id-ctrl -o json "/dev/${ctrl##*/}" >"$output/nvme-id-ctrl.json"
 nvme id-ns -o json "$disk" >"$output/nvme-id-ns.json"
+printf 'transport=tcp\naddress=%s\nrequested_io_queues=%s\n' "$address" "$io_queues" >"$output/connection.txt"
+if [[ -r "$ctrl/queue_count" ]]; then
+    printf 'controller_queue_count=%s\n' "$(cat "$ctrl/queue_count")" >>"$output/connection.txt"
+fi
 uname -a >"$output/kernel.txt"
 fio --version >"$output/fio-version.txt"
 for pattern in read write; do

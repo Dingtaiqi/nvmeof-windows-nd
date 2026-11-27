@@ -20,10 +20,15 @@ def fio_sample(folder, operation, case):
     job, = json.loads(path.read_text(encoding="utf-8"))["jobs"]
     if job["error"]:
         raise ValueError(f"fio error {job['error']} in {path}")
+    _, block, depth = case.split("-")
+    options = job["job options"]
+    expected = {"rw": operation, "bs": block, "iodepth": depth[2:], "direct": "1"}
+    if any(options.get(name) != value for name, value in expected.items()):
+        raise ValueError(f"fio workload differs from the result filename in {path}")
     result = job[operation]
     rate = result["bw_bytes"] / MIB
     tail = result["lat_ns"]["percentile"]["99.000000"] / 1000
-    jobs = int(job.get("job options", {}).get("numjobs", 1))
+    jobs = int(options.get("numjobs", 1))
     return rate, result["iops"], tail, jobs
 
 
