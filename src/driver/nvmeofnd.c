@@ -110,6 +110,7 @@
 #define NVMEOFND_SENSE_ILLEGAL_REQ    0x05
 #define NVMEOFND_SENSE_NOT_READY      0x02
 #define NVMEOFND_SENSE_MEDIUM_ERROR   0x03
+#define NVMEOFND_INQUIRY_CMDQUE       0x02u
 
 #define NVMEOFND_TAG          'dnfo'
 
@@ -137,6 +138,7 @@
 // Queue depth: StorPort is told 32 outstanding requests per LUN; the queue is
 // twice that so a burst can never be refused in practice.
 #define NVMEOFND_MAX_PENDING  64
+#define NVMEOFND_QUEUE_DEPTH  32u
 #define NVMEOFND_MAX_QUEUES   8u
 #define NVMEOFND_MAX_PIPELINE 8u
 
@@ -356,6 +358,7 @@ typedef struct _NVMEOFND_ENGINE {
     BOOLEAN         ThreadStarted;
     ULONG           Queues;       // connections/worker threads actually open (1..MAX)
     ULONG           PipeDepth;    // SRBs batched per wake (nvmeofnd_pipelinedepth, live)
+    ULONG           BatchPeak;
     ULONG           DepthCheckedAt; // ms of the last live re-read of the depth
     PVOID           Conn[8];      // one NVTCP connection per queue
     PVOID           AdminConn;    // standard controller's admin queue
@@ -376,6 +379,7 @@ typedef struct _NVMEOFND_EXTENSION {
     ULONG   Blocks;
     ULONG   BlockBytes;
     BOOLEAN Ready;
+    BOOLEAN QueueDepthConfigured;
     ULONG   InitStatus;                // NTSTATUS of the last bring-up, for the log
     // SCSI I/O runs in the worker at PASSIVE_LEVEL, but the counters still live
     // in the extension: they are published from the WMI SRB path and every 128
@@ -832,6 +836,7 @@ static VOID NvmeofndRefreshDepth(PNVMEOFND_ENGINE Eng)
     if (d != Eng->PipeDepth) {
         NvmeofndLogF("pipeline depth changed live: %u -> %u", Eng->PipeDepth, d);
         Eng->PipeDepth = d;
+        NvmeofndTrace(L"TracePipelineDepth", d);
     }
 }
 
@@ -851,6 +856,8 @@ static BOOLEAN NvmeofndPrepareRw(PNVMEOFND_ENGINE Eng, PVOID Ext, PSCSI_REQUEST_
     PVOID buffer = NULL;
 
     if (Srb->Function != SRB_FUNCTION_EXECUTE_SCSI || Srb->CdbLength < 6) return FALSE;
+    if (Eng->AdminConn != NULL && (Srb->SrbFlags & SRB_FLAGS_QUEUE_ACTION_ENABLE) != 0 &&
+        Srb->QueueAction == SRB_ORDERED_QUEUE_TAG_REQUEST) return FALSE;
     switch (op) {
     case NVMEOFND_OPC_READ6:
     case NVMEOFND_OPC_WRITE6:
@@ -1021,6 +1028,10 @@ static VOID NvmeofndWorker(PVOID Context)
                 lens[n] = bytes;
                 isReads[n] = isRead;
                 n++;
+            }
+            if (standard && n > eng->BatchPeak) {
+                eng->BatchPeak = n;
+                NvmeofndTrace(L"TraceBatchPeak", n);
             }
             st = n != 0 ? NvtcpkBatch(conn, cmds, n) : STATUS_SUCCESS;
             for (i = 0; i < n; i++) {
@@ -1322,6 +1333,7 @@ static NTSTATUS NvmeofndEngineAttach(PNVMEOFND_EXTENSION Ext)
     // live (NvmeofndRefreshDepth), so a test sets 2 once the system is up.
     g_engine->PipeDepth = 1;
     NvmeofndTrace(L"nvmeofnd_pipelinedepth", 1);
+    NvmeofndTrace(L"TracePipelineDepth", 1);
     NvmeofndLogF("pipeline depth: 1 at boot; nvmeofnd_pipelinedepth is a live knob");
 
     st = NvmeofndStartWorker(g_engine);
@@ -1469,6 +1481,14 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
         if (!evpd) {
             give = (want < sizeof(g_Inquiry)) ? want : sizeof(g_Inquiry);
             RtlCopyMemory(buffer, g_Inquiry, give);
+            if (Eng->AdminConn != NULL && give > 7) {
+                ((PUCHAR)buffer)[7] |= NVMEOFND_INQUIRY_CMDQUE;
+            }
+            if (!ext->QueueDepthConfigured) {
+                ext->QueueDepthConfigured = StorPortSetDeviceQueueDepth(
+                    DeviceExtension, Srb->PathId, Srb->TargetId, Srb->Lun, NVMEOFND_QUEUE_DEPTH);
+                NvmeofndTrace(L"TraceQueueDepthConfigured", (ULONG)ext->QueueDepthConfigured);
+            }
             Srb->DataTransferLength = give;
         } else if (page == 0x00) {
             static const UCHAR pages[3] = { 0x00, 0x80, 0x83 };
@@ -1819,7 +1839,6 @@ static BOOLEAN NvmeofndInitialize(PVOID DeviceExtension)
 
     NvmeofndTrace(L"TraceBlocks", ext->Blocks);
     NvmeofndTrace(L"TraceBlockBytes", ext->BlockBytes);
-    StorPortSetDeviceQueueDepth(DeviceExtension, 0, 0, 0, 32);
     ext->Ready = TRUE;
 
     // Announce the LUN: until this fires, the storage stack does not know the
