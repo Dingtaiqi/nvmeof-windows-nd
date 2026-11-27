@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Dingtaiqi
 # SPDX-License-Identifier: Apache-2.0
-"""Compare fio and DiskSpd's matched sequential scratch workloads."""
+"""Compare matched sequential scratch workloads measured by fio or DiskSpd."""
 
 import argparse
 import csv
@@ -52,7 +52,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--linux", action="append", type=Path, required=True)
     parser.add_argument("--windows", action="append", type=Path, required=True)
+    parser.add_argument("--windows-fio", action="store_true",
+                        help="use Windows fio JSON instead of DiskSpd XML")
     options = parser.parse_args()
+    read_windows = fio_sample if options.windows_fio else diskspd_sample
     rows = []
     for operation, block, depth in itertools.product(
         ("read", "write"), ("4k", "64k", "1m"), (1, 8, 32)
@@ -60,7 +63,7 @@ def main():
         case = f"{operation}-{block}-qd{depth}"
         linux, linux_iops, linux_us = median_sample(fio_sample, options.linux, operation, case)
         windows, windows_iops, windows_us = median_sample(
-            diskspd_sample, options.windows, operation, case
+            read_windows, options.windows, operation, case
         )
         rows.append((
             operation, block, depth, f"{linux:.2f}", f"{windows:.2f}",
