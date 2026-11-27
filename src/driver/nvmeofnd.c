@@ -365,6 +365,9 @@ typedef struct _NVMEOFND_ENGINE {
     ULONG           Queues;       // connections/worker threads actually open (1..MAX)
     ULONG           PipeDepth;    // SRBs batched per wake (nvmeofnd_pipelinedepth, live)
     ULONG           BatchPeak;
+    ULONG           MergePeak;
+    PUCHAR          MergeBuffer;
+    ULONG           InlineWriteBytes;
     ULONG           DepthCheckedAt; // ms of the last live re-read of the depth
     PVOID           Conn[8];      // one NVTCP connection per queue
     PVOID           AdminConn;    // standard controller's admin queue
@@ -841,6 +844,7 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, BOOLEAN Reopening)
                                 &controllerId, inlineLimit, &Eng->Conn[0]);
         if (!NT_SUCCESS(st)) goto fail;
         Eng->AdminConn = conn;
+        Eng->InlineWriteBytes = inlineLimit;
         Eng->ConnectedTarget = target;
         Eng->NamespaceId = identity;
         RtlCopyMemory(Eng->ControllerSerial, sn, sizeof(Eng->ControllerSerial));
@@ -891,11 +895,9 @@ typedef struct _NVMEOFND_WORKER_CTX {
     ULONG            Index;
 } NVMEOFND_WORKER_CTX, *PNVMEOFND_WORKER_CTX;
 
-static ULONG NvmeofndReadDepth(VOID);
+static ULONG NvmeofndReadDepth(BOOLEAN Standard);
 
-// The depth is a LIVE knob, and boot always starts at 1 (the safe value): a batch
-// test that wedges the machine therefore comes back safe by itself.  Read at most
-// once a second, so setting 1 in the registry stops batching within a second.
+// Re-read the optional depth override at most once a second.
 static VOID NvmeofndRefreshDepth(PNVMEOFND_ENGINE Eng)
 {
     ULONG now = NvmeofndNowMs();
@@ -905,8 +907,7 @@ static VOID NvmeofndRefreshDepth(PNVMEOFND_ENGINE Eng)
         return;
     }
     Eng->DepthCheckedAt = now;
-    d = NvmeofndReadDepth();
-    if (!Eng->Standard) d = min(d, NVMEOF_TCPK_LEGACY_BATCH_MAX);
+    d = NvmeofndReadDepth(Eng->Standard);
     if (d != Eng->PipeDepth) {
         NvmeofndLogF("pipeline depth changed live: %u -> %u", Eng->PipeDepth, d);
         Eng->PipeDepth = d;
@@ -1025,6 +1026,91 @@ static ULONGLONG NvmeofndQpcUs(ULONGLONG from, ULONGLONG to)
     return ((to - from) * 1000000ULL) / g_ndFreq;
 }
 
+typedef struct _NVMEOFND_IO_RUN {
+    ULONG First;
+    ULONG End;
+    ULONG Bytes;
+} NVMEOFND_IO_RUN;
+
+static BOOLEAN NvmeofndMergeLength(PNVMEOFND_ENGINE Eng, BOOLEAN Read, ULONG Bytes)
+{
+    // Small reads save header processing. Larger reads avoid a scatter copy.
+    // Keep writes that already fit in a capsule on the ordinary inline path.
+    return Read ? Bytes <= NVMEOFND_CHUNK_MIN : Bytes > Eng->InlineWriteBytes;
+}
+
+/* Each batch has a single direction and fits the merge buffer. Keep the
+ * original requests in FIFO order and combine adjacent, compatible ranges. */
+static NTSTATUS NvmeofndSubmitBatch(PNVMEOFND_ENGINE Eng, PVOID Conn, NVTCPK_CMD* Commands,
+                                    const ULONG* Lengths, ULONG Count)
+{
+    NVTCPK_CMD wire[NVMEOFND_MAX_PIPELINE];
+    NVMEOFND_IO_RUN runs[NVMEOFND_MAX_PIPELINE];
+    ULONG nRuns = 0, first = 0, bufferOffset = 0;
+    const BOOLEAN read = Commands[0].opcode == NVMEOF_TCPK_OPC_READ;
+    NTSTATUS st;
+
+    while (first < Count) {
+        ULONG end = first + 1;
+        ULONG bytes = Lengths[first];
+        const BOOLEAN merge = NvmeofndMergeLength(Eng, read, bytes);
+        const ULONG flags = Commands[first].cdw12 & ~0xffffu;
+        while (merge && end < Count && Lengths[end] <= Eng->ChunkBytes - bytes &&
+               NvmeofndMergeLength(Eng, read, Lengths[end]) &&
+               (Commands[end].cdw12 & ~0xffffu) == flags &&
+               Commands[end].nsid == Commands[first].nsid &&
+               Commands[end].cdw10 == (ULONGLONG)Commands[first].cdw10 + bytes / Eng->BlockBytes) {
+            bytes += Lengths[end++];
+        }
+        runs[nRuns++] = (NVMEOFND_IO_RUN){first, end, bytes};
+        first = end;
+    }
+    if (nRuns == Count) return NvtcpkBatch(Conn, Commands, Count);
+
+    for (ULONG i = 0; i < nRuns; i++) {
+        const NVMEOFND_IO_RUN* run = &runs[i];
+        ULONG merged = run->End - run->First;
+        wire[i] = Commands[run->First];
+        if (merged == 1) continue;
+        if (merged > Eng->MergePeak) {
+            Eng->MergePeak = merged;
+            NvmeofndTrace(L"TraceMergePeak", merged);
+        }
+        wire[i].cdw12 = (wire[i].cdw12 & ~0xffffu) | (run->Bytes / Eng->BlockBytes - 1u);
+        if (read) {
+            wire[i].outData = Eng->MergeBuffer + bufferOffset;
+            wire[i].outBytes = run->Bytes;
+            bufferOffset += run->Bytes;
+        } else {
+            wire[i].inData = Eng->MergeBuffer + bufferOffset;
+            wire[i].inBytes = run->Bytes;
+            for (ULONG j = run->First; j < run->End; j++) {
+                RtlCopyMemory(Eng->MergeBuffer + bufferOffset, Commands[j].inData, Lengths[j]);
+                bufferOffset += Lengths[j];
+            }
+        }
+    }
+    st = NvtcpkBatch(Conn, wire, nRuns);
+    for (ULONG i = 0; i < nRuns; i++) {
+        const NVMEOFND_IO_RUN* run = &runs[i];
+        const NVTCPK_CMD* completed = &wire[i];
+        BOOLEAN scatter = read && run->End - run->First > 1;
+        ULONG offset = 0;
+        for (ULONG j = run->First; j < run->End; j++) {
+            Commands[j].done = completed->done;
+            Commands[j].status = completed->status;
+            if (scatter && completed->done && completed->status == 0) {
+                RtlCopyMemory(Commands[j].outData, (PUCHAR)completed->outData + offset, Lengths[j]);
+                Commands[j].dataLen = Lengths[j];
+                offset += Lengths[j];
+            } else if (!scatter) {
+                Commands[j].dataLen = completed->dataLen;
+            }
+        }
+    }
+    return st;
+}
+
 // One worker per connection.  With nvmeofnd_pipelinedepth = 1 it takes one slot per
 // wake and runs it; above that it takes up to that many ready READ/WRITE SRBs and
 // hands them to NvtcpkBatch, so one connection keeps several commands in flight.
@@ -1108,7 +1194,12 @@ static VOID NvmeofndWorker(PVOID Context)
                 eng->BatchPeak = n;
                 NvmeofndTrace(L"TraceBatchPeak", n);
             }
-            st = n != 0 ? NvtcpkBatch(conn, cmds, n) : STATUS_SUCCESS;
+            st = STATUS_SUCCESS;
+            if (standard && n > 1 && eng->MergeBuffer != NULL) {
+                st = NvmeofndSubmitBatch(eng, conn, cmds, lens, n);
+            } else if (n != 0) {
+                st = NvtcpkBatch(conn, cmds, n);
+            }
             if (standard && st == NVMEOF_TCPK_CONTROLLER_LOST) eng->ReopenController = TRUE;
             for (i = 0; i < n; i++) {
                 PNVMEOFND_EXTENSION ext = (PNVMEOFND_EXTENSION)exts[i];
@@ -1304,20 +1395,19 @@ static ULONG NvmeofndReadQueues(VOID)
     return q;
 }
 
-// How many SRBs one worker hands to the transport at once.  Default 1 keeps the
-// old behaviour exactly; nvmeofnd_pipelinedepth = 4 sends four capsules before
-// reading any response, which is what hides the per-command round trip.
-static ULONG NvmeofndReadDepth(VOID)
+// How many SRBs one worker hands to the transport at once.
+static ULONG NvmeofndReadDepth(BOOLEAN Standard)
 {
     UNICODE_STRING keyName, valueName;
     OBJECT_ATTRIBUTES oa;
     HANDLE key = NULL;
     UCHAR buf[24];
     ULONG len = sizeof(buf);
-    ULONG d = 1;
+    ULONG d = Standard ? NVMEOF_TCPK_BATCH_MAX : 1u;
+    ULONG limit = Standard ? NVMEOF_TCPK_BATCH_MAX : NVMEOF_TCPK_LEGACY_BATCH_MAX;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return 1;
+        return d;
     }
     RtlInitUnicodeString(&keyName, L"\\Registry\\Machine\\Software\\NVMeoFProbe");
     InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -1332,9 +1422,7 @@ static ULONG NvmeofndReadDepth(VOID)
         }
         ZwClose(key);
     }
-    if (d < 1) { d = 1; }
-    if (d > NVMEOFND_MAX_PIPELINE) { d = NVMEOFND_MAX_PIPELINE; }
-    return d;
+    return min(max(d, 1u), limit);
 }
 
 // Idempotent: HwInitialize calls it once, and a device restart finds the engine
@@ -1399,16 +1487,22 @@ static NTSTATUS NvmeofndEngineAttach(PNVMEOFND_EXTENSION Ext)
     NvmeofndLogF("queues: %u connection(s) -> up to %u commands in flight",
                  g_engine->Queues, g_engine->Queues);
 
-    // Boot always arms depth 1 AND writes 1 back: a batch test that wedges the
-    // machine therefore cannot arm a wedge loop at the next boot.  The knob is
-    // live (NvmeofndRefreshDepth), so a test sets 2 once the system is up.
-    g_engine->PipeDepth = 1;
-    NvmeofndTrace(L"nvmeofnd_pipelinedepth", 1);
-    NvmeofndTrace(L"TracePipelineDepth", 1);
-    NvmeofndLogF("pipeline depth: 1 at boot; nvmeofnd_pipelinedepth is a live knob");
+    if (g_engine->Standard) {
+        g_engine->PipeDepth = NvmeofndReadDepth(TRUE);
+    } else {
+        // Preserve the private loopback transport's one-command startup.
+        g_engine->PipeDepth = 1;
+        NvmeofndTrace(L"nvmeofnd_pipelinedepth", 1);
+    }
+    NvmeofndTrace(L"TracePipelineDepth", g_engine->PipeDepth);
+    NvmeofndLogF("pipeline depth at attach: %u; nvmeofnd_pipelinedepth is a live knob",
+                  g_engine->PipeDepth);
 
     g_engine->ChunkCheckedAt = 0;
     if (g_engine->Standard) {
+        if (g_engine->MergeBuffer == NULL) {
+            g_engine->MergeBuffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, NVMEOFND_CHUNK_MAX, NVMEOFND_TAG);
+        }
         g_engine->ChunkBytes = g_engine->MaxIoBytes;
         NvmeofndRefreshChunk(g_engine);
     } else {

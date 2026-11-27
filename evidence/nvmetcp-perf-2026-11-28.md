@@ -121,6 +121,8 @@ The 4 KiB QD32 p99 was 1.09 ms for reads and 0.94 ms for writes, compared with 1
 
 The earlier Linux runs requested two I/O queues. A 30-second-per-case native run with one requested I/O queue reported two controller queues in sysfs, one admin and one I/O. The Windows lab guests were powered off during the native run. The 4 KiB QD32 result was 490.2 MiB/s read and 512.5 MiB/s write. The eight-command Windows measurements correspond to 33.1% and 34.2% of this native sample. At 1 MiB QD32 they correspond to 84.3% read and 90.7% write. Results from the two native configurations are tracked independently.
 
+A second one-I/O-queue run measured 469.4 MiB/s for 4 KiB QD32 reads. The two one-queue medians at QD32 were 479.8/506.0 MiB/s read/write at 4 KiB, 2,296.6/1,653.9 at 64 KiB, and 2,366.7/1,591.0 at 1 MiB. A subsequent run requesting two I/O queues reported three controller queues in sysfs and measured 224.5/224.8 MiB/s for 4 KiB QD32. These observed queue configurations provide separate references.
+
 ### Windows transport experiments
 
 Reusing a WSK IRP at the same depth changed 64 KiB QD32 writes from 545.5 to 610.9 MiB/s and 4 KiB QD32 reads from 162.2 to 146.1 MiB/s in one matrix. The variant that also read ahead when receiving PDUs reached 1,921.4 MiB/s on 1 MiB QD8 reads, and its 64 KiB and most 1 MiB writes were slower than the reuse-only measurements. Both candidates passed the Windows and independent Linux CRC32C checks.
@@ -143,6 +145,12 @@ At 4 KiB QD32 the larger pipeline improved reads by 21.4% and writes by 30.3%. W
 ### Adjacent-request merge experiment
 
 One candidate merged compatible consecutive SRBs into larger NVMe commands on the standard queue. At 64 KiB QD32 Windows writes increased from 620.6 to 929.4 MiB/s. At 4 KiB QD32 reads increased from 200.5 to 265.2 MiB/s, and at 4 KiB QD8 writes changed from 163.3 to 112.9 MiB/s. The candidate passed independent Linux readback after the complete matrix. A separate 64 KiB Windows write capture counted 61 visible 64 KiB commands and 61 visible 1 MiB commands. The same sizes appeared in the R2T grants and host data headers. A subsequent 64 KiB verification job at application QD32 wrote and verified 32 MiB on Windows. Native Linux verified the same data.
+
+A 30-second diagnostic with a single fio worker, random 4 KiB I/O at QD32 and 70% reads gave 47.6 MiB/s read and 20.4 MiB/s write on the Windows merge candidate. Native Linux with one I/O queue gave 290.9 MiB/s read and 125.1 MiB/s write on the same mixed workload.
+
+The selective version merges small consecutive reads and consecutive writes that exceed the target's inline capacity. It measured 265.3 MiB/s for 4 KiB QD32 reads, 227.0 MiB/s for 4 KiB QD32 writes, and 950.8/968.5 MiB/s for 64 KiB writes at QD8/QD32. The 4 KiB QD1 read was 31.1 MiB/s, versus 37.0 for the unmerged 32-command build. Windows and native Linux both verified the final 32 MiB again. The Windows verification used 4 KiB at QD32.
+
+On a clean Windows guest, the selective build started with `TracePipelineDepth=32` and no registry override. Adding a DWORD `nvmeofnd_pipelinedepth=8` lowered the live limit to eight. Removing that value restored 32 before the benchmark.
 
 ### Extended data verification
 
@@ -168,7 +176,7 @@ A Windows SCSI pass-through test sent WRITE(10) with FUA, SYNCHRONIZE CACHE(10),
 2. For the native comparison, run `sudo bash linux/nvmet_tcp_bench.sh <lab-ip> <new-result-directory> 10` from the Linux initiator. Keep its fio JSON, Identify output and kernel version.
 3. Build the Windows x64 miniport using `src\driver\build_d2.cmd --unsigned --optimized` with WDK 10.0.26100.0. Use `tools\package_nvmetcp_test.ps1` and a local test-signing certificate to build the SYS, INF and CAT package for the isolated Windows VM. [Microsoft driver test-signing documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing)
 4. Before starting the device, use `tools\set_nvmetcp_target.ps1` to configure the IPv4 address, subsystem NQN and a stable host UUID. To use the lab target, supply the NQN `nqn.2026-11.dev.ree:nvmetcp-perf`.
-5. Confirm the Windows scratch disk is raw, 512 MiB and named `NVMeoFND TCP REMOTE LUN`. If the Windows Server storage policy presents it offline and read-only, set those attributes to false for that disk. The standard path defaults to the controller's command limit capped at 1 MiB. Check `TraceChunkBytes` for the actual limit and `nvmeofnd_chunkkb` for any live override in `HKLM\Software\NVMeoFProbe`.
+5. Confirm the Windows scratch disk is raw, 512 MiB and named `NVMeoFND TCP REMOTE LUN`. If the Windows Server storage policy presents it offline and read-only, set those attributes to false for that disk. The standard path defaults to 32 concurrent commands and the controller's command limit capped at 1 MiB. Check `TracePipelineDepth` and `TraceChunkBytes` in `HKLM\Software\NVMeoFProbe`. DWORD values `nvmeofnd_pipelinedepth` and `nvmeofnd_chunkkb` provide live overrides.
 6. On the Windows VM, run `tools\run_nvmetcp_bench.ps1 -DiskSpd <diskspd.exe> -OutputDirectory <new-result-directory> -Seconds 10` from an elevated shell at normal process priority. If launching through Task Scheduler, set priority 4. Use the x64 release of Microsoft DiskSpd. Add `-Fio <fio.exe> -VerifyBlockSize 1m` to verify 32 MiB after the performance run. Supply `-Fio` with no `-DiskSpd` to run the matrix with `windowsaio` and save fio JSON. Keep the benchmark output, launcher priority and driver settings from each run. [Microsoft DiskSpd releases](https://github.com/microsoft/diskspd/releases)
 7. Alternate runs on the two clients with the same namespace contents and host load. Run `python tools/compare_nvmetcp_bench.py --linux <fio-directory> --windows <windows-directory>` for throughput, IOPS and p99 latency per workload. Add `--windows-fio` for a Windows fio directory. Pass either directory flag again to aggregate several runs by median. Record the block size, effective queue depth, durability flags and number of client workers.
    Use `--block-size`, `--operation` or `--queue-depth` for a targeted subset recorded on both clients.
