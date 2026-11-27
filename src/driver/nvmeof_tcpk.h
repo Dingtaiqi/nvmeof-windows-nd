@@ -27,8 +27,8 @@
  *   - On unload, close every connection BEFORE releasing the provider NPI: a
  *     socket whose provider has gone is a socket that cannot be closed.
  *
- * A time out poisons a connection.  A poisoned connection is logged and leaked
- * on purpose, never freed: the WSK request that timed out still owns its IRP,
+ * An IRP still owned by WSK after a timeout poisons the connection. The driver
+ * retains the connection because the timed-out WSK request still owns its IRP,
  * and wsk.h forbids closing a socket while a WSK call has not returned control.
  * NvtcpClose on a poisoned connection returns success and releases nothing.
  */
@@ -49,6 +49,8 @@
 /* Identify data size and the legacy in-capsule data ceiling. */
 #define NVMEOF_TCPK_MAX_DATA        4096u
 #define NVMEOF_TCPK_NQN_BYTES       256u
+/* The I/O queue needs a new admin association. The failed command stays failed. */
+#define NVMEOF_TCPK_CONTROLLER_LOST STATUS_DEVICE_NOT_CONNECTED
 
 typedef struct _NVTCPK_TARGET {
     ULONG  ipv4NetworkOrder;

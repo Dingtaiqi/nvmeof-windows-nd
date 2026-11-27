@@ -155,6 +155,7 @@
 #define NVMEOF_TCPK_SEND_MS        10000u
 #define NVMEOF_TCPK_RECV_MS        30000u    /* one command's response             */
 #define NVMEOF_TCPK_CLOSE_MS       10000u
+#define NVMEOF_TCPK_CANCEL_MS       1000u
 
 /* A peer asking for a capsule data alignment larger than this is not a peer that
  * this transport can serve out of a 4 KiB in-capsule window, and it is also the
@@ -519,7 +520,8 @@ static void NvtcpkStepStart(NVMEOF_TCPK_ASYNC* a)
  *     was not completed and must not be waited on).
  * Getting that distinction wrong is an infinite wait or a freed IRP, so it is
  * spelled out here rather than inlined at six call sites. */
-static NTSTATUS NvtcpkStepFinish(NTSTATUS callStatus, NVMEOF_TCPK_ASYNC* a, ULONG waitMs, const char* what)
+static NTSTATUS NvtcpkStepFinish(NTSTATUS callStatus, NVMEOF_TCPK_ASYNC* a, ULONG waitMs,
+                                 PIRP cancelIrp, const char* what)
 {
     LARGE_INTEGER t;
     NTSTATUS st;
@@ -528,6 +530,16 @@ static NTSTATUS NvtcpkStepFinish(NTSTATUS callStatus, NVMEOF_TCPK_ASYNC* a, ULON
     if (callStatus == STATUS_PENDING) {
         t.QuadPart = -((LONGLONG)waitMs * 10000);
         if (KeWaitForSingleObject(&a->done, Executive, KernelMode, FALSE, &t) == STATUS_TIMEOUT) {
+            if (cancelIrp != NULL) {
+                (void)IoCancelIrp(cancelIrp);
+                t.QuadPart = -((LONGLONG)NVMEOF_TCPK_CANCEL_MS * 10000);
+                if (KeWaitForSingleObject(&a->done, Executive, KernelMode, FALSE, &t) == STATUS_SUCCESS) {
+                    InterlockedDecrement(&g_opsInFlight);
+                    NvtcpkLogF("!! %s: timed out after %u ms; IRP completed after cancellation request",
+                               what, waitMs);
+                    return STATUS_IO_TIMEOUT;
+                }
+            }
             a->dead = TRUE;
             InterlockedDecrement(&g_opsInFlight);
             NvtcpkLogF("!! %s: no completion after %u ms; its IRP and buffers are still owned by WSK,"
@@ -759,7 +771,7 @@ static NTSTATUS NvtcpkSetSockOpt(PNVMEOF_TCPK_CONN c, ULONG option, ULONG value)
     st = cd->WskControlSocket(c->socket, WskSetOption, option,
                               NVMEOF_TCPK_SOL_SOCKET, sizeof(value), &value,
                               0, NULL, NULL, irp);
-    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_HS_MS, "WskSetOption");
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_HS_MS, NULL, "WskSetOption");
     if (st == STATUS_IO_TIMEOUT) {
         NvtcpkSetPoisoned(c);
         return st;                      /* IRP still owned by WSK: leak it */
@@ -782,7 +794,7 @@ static NTSTATUS NvtcpkSocketCreate(PNVMEOF_TCPK_CONN c, PWSK_CLIENT client)
     st = d->WskSocket(client, AF_INET, SOCK_STREAM, NVMEOF_TCPK_IPPROTO_TCP,
                       WSK_FLAG_CONNECTION_SOCKET, c, &g_socketDispatch,
                       NULL, NULL, NULL, irp);
-    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_HS_MS, "WskSocket");
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_HS_MS, NULL, "WskSocket");
     if (st == STATUS_IO_TIMEOUT) {
         NvtcpkSetPoisoned(c);
         return st;                      /* IRP still owned by WSK: leak it */
@@ -801,7 +813,10 @@ static NTSTATUS NvtcpkSocketCreate(PNVMEOF_TCPK_CONN c, PWSK_CLIENT client)
         {
             const ULONG win = 1024u * 1024u;
             NTSTATUS o1 = NvtcpkSetSockOpt(c, NVMEOF_TCPK_SO_RCVBUF, win);
-            NTSTATUS o2 = NvtcpkSetSockOpt(c, NVMEOF_TCPK_SO_SNDBUF, win);
+            NTSTATUS o2;
+            if (c->poisoned) return o1;
+            o2 = NvtcpkSetSockOpt(c, NVMEOF_TCPK_SO_SNDBUF, win);
+            if (c->poisoned) return o2;
             NvtcpkLogF("socket buffers (IRP issued): RCVBUF 0x%08X SNDBUF 0x%08X, 1 MiB asked",
                        (unsigned)o1, (unsigned)o2);
         }
@@ -830,7 +845,7 @@ static NTSTATUS NvtcpkBind(PNVMEOF_TCPK_CONN c)
     }
     NvtcpkStepStart(&c->async);
     st = NvtcpkDispatch(c)->WskBind(c->socket, (PSOCKADDR)&local, 0, irp);
-    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_HS_MS, "WskBind");
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_HS_MS, NULL, "WskBind");
     if (st == STATUS_IO_TIMEOUT) {
         NvtcpkSetPoisoned(c);
         return st;
@@ -849,7 +864,7 @@ static NTSTATUS NvtcpkConnect(PNVMEOF_TCPK_CONN c)
     }
     NvtcpkStepStart(&c->async);
     st = NvtcpkDispatch(c)->WskConnect(c->socket, (PSOCKADDR)&c->remote, 0, irp);
-    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_CONNECT_MS, "WskConnect");
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_CONNECT_MS, NULL, "WskConnect");
     if (st == STATUS_IO_TIMEOUT) {
         NvtcpkSetPoisoned(c);
         return st;
@@ -875,7 +890,7 @@ static NTSTATUS NvtcpkSocketClose(PNVMEOF_TCPK_CONN c)
     }
     NvtcpkStepStart(&c->async);
     st = NvtcpkDispatch(c)->WskCloseSocket(c->socket, irp);
-    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_CLOSE_MS, "WskCloseSocket");
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_CLOSE_MS, NULL, "WskCloseSocket");
     if (st == STATUS_IO_TIMEOUT) {
         NvtcpkSetPoisoned(c);
         return st;
@@ -1008,7 +1023,7 @@ static NTSTATUS NvtcpkSend(PNVMEOF_TCPK_CONN c, ULONG len)
     NvtcpkStepStart(&c->async);
     st = d->WskSend(c->socket, &buf, WSK_FLAG_NODELAY, irp);
     callSt = st;
-    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_SEND_MS, "WskSend");
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_SEND_MS, c->standard ? irp : NULL, "WskSend");
     if (g_diagCur != NULL) {
         g_diagCur->callSt = callSt;
         g_diagCur->irpSt = c->async.status;
@@ -1024,7 +1039,7 @@ static NTSTATUS NvtcpkSend(PNVMEOF_TCPK_CONN c, ULONG len)
                    (unsigned)c->async.info, (unsigned)(allocNow - freeNow));
     }
     g_sendSeen++;
-    if (st == STATUS_IO_TIMEOUT) {
+    if (st == STATUS_IO_TIMEOUT && (!c->standard || c->async.dead)) {
         NvtcpkSetPoisoned(c);
         return st;                      /* IRP, MDL and buffer stay with WSK */
     }
@@ -1084,8 +1099,8 @@ static NTSTATUS NvtcpkRecv(PNVMEOF_TCPK_CONN c, ULONG off, ULONG want)
         buf.Length = want - got;
         NvtcpkStepStart(&c->async);
         st = d->WskReceive(c->socket, &buf, WSK_FLAG_WAITALL, irp);
-        st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_RECV_MS, "WskReceive");
-        if (st == STATUS_IO_TIMEOUT) {
+        st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_RECV_MS, c->standard ? irp : NULL, "WskReceive");
+        if (st == STATUS_IO_TIMEOUT && (!c->standard || c->async.dead)) {
             NvtcpkSetPoisoned(c);
             return st;                  /* IRP, MDL and buffer stay with WSK */
         }
@@ -1492,9 +1507,17 @@ static NTSTATUS NvtcpkStdControl(PNVMEOF_TCPK_CONN c, const UCHAR* sqe,
     NTSTATUS st = NvtcpkStdExchange(c, sqe, payload, bytes, bytes, NULL, 0,
                                     &nvmeStatus, result);
     if (NT_SUCCESS(st) && nvmeStatus != 0) {
+        const USHORT invalidConnect = (NVMEOF_SCT_COMMAND_SPECIFIC << 8) | NVMEOF_SC_CONNECT_INVALID_PARAM;
+        const ULONG connectDataCntlid = (1u << 16) | FIELD_OFFSET(nvmeof_connect_data, cntlid);
         NvtcpkLogF("control qid=%u opcode=0x%02X fctype=0x%02X status=0x%04X result=0x%08X",
                    (unsigned)c->qid, (unsigned)sqe[0], (unsigned)sqe[4],
                    (unsigned)nvmeStatus, (unsigned)*result);
+        /* Connect's IATTR=1 locates the invalid parameter in Connect Data. */
+        if (c->qid != 0 && sqe[0] == NVMEOF_OPC_FABRICS && sqe[4] == NVMEOF_FCTYPE_CONNECT &&
+            (nvmeStatus == NVMEOF_SC_CMD_SEQ_ERROR ||
+             (nvmeStatus == invalidConnect && (ULONG)*result == connectDataCntlid))) {
+            return NVMEOF_TCPK_CONTROLLER_LOST;
+        }
         return STATUS_IO_DEVICE_ERROR;
     }
     return st;
@@ -1606,6 +1629,7 @@ static NTSTATUS NvtcpkReconnect(PNVMEOF_TCPK_CONN c, const char* why)
         return st;
     }
     st = NvtcpkBind(c);
+    if (c->poisoned) return st;
     if (!NT_SUCCESS(st)) {
         NvtcpkLogF("reconnect: WskBind(wildcard) = 0x%08X (continuing to connect unbound)", st);
     }
@@ -1731,6 +1755,7 @@ static NTSTATUS NvtcpkOpen(WSK_REGISTRATION* reg, WSK_PROVIDER_NPI* provider,
 
     /* Bind is best effort; a failure here is logged and connect is tried anyway. */
     st = NvtcpkBind(c);
+    if (c->poisoned) goto fail_close;
     if (!NT_SUCCESS(st)) {
         NvtcpkLogF("WskBind(wildcard) = 0x%08X (continuing to connect unbound)", st);
     }

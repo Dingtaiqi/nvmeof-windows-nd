@@ -1200,6 +1200,7 @@ static inline const char* nvmeof_idc_str(const nvmeof_id_ctrl_buf* b, uint32_t o
 #define NVMEOF_ID_NS_OFF_FLBAS    26u   // u8, formatted LBA size index
 #define NVMEOF_ID_NS_OFF_NMIC     30u   // u8, multi-path capabilities
 #define NVMEOF_ID_NS_OFF_NSATTR   99u   // u8, namespace attributes
+#define NVMEOF_ID_NS_OFF_NGUID    104u  // NGUID followed by the EUI-64
 #define NVMEOF_ID_NS_OFF_LBAF     128u  // nvmeof_lbaf[nlbaf+1]
 
 // FLBAS does not hold the LBA format index in one piece: bits 3:0 are the low

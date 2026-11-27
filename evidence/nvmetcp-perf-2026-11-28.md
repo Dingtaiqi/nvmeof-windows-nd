@@ -98,6 +98,31 @@ The VirtIO path uses a separate internal bridge with one vNIC queue, MTU 1500, a
 
 All 18 cases completed on each client. Windows verified the 32 MiB it wrote using 1 MiB CRC32C units. The native Linux initiator independently verified those same bytes before any further writes. At 1 MiB and QD8 the p99 read latency was 7.37 ms on Windows and 6.91 ms on Linux, and the p99 write latency was 7.18 ms and 6.91 ms respectively.
 
+### Eight-command pipeline
+
+The `7426089` driver measured with `nvmeofnd_pipelinedepth=8` reached a peak batch of eight, with the same VirtIO path, command-size limit and fio parameters. The Windows throughput changed as follows. The Windows and native Linux CRC32C readback each passed again after the measurement.
+
+| Operation | Block size | Depth | Windows depth 1 MiB/s | Windows depth 8 MiB/s | Native Linux MiB/s |
+|---|---:|---:|---:|---:|---:|
+| Read | 4 KiB | 8 | 40.3 | 139.6 | 194.0 |
+| Read | 4 KiB | 32 | 39.4 | 162.2 | 205.8 |
+| Write | 4 KiB | 8 | 35.2 | 149.5 | 208.9 |
+| Write | 4 KiB | 32 | 47.7 | 175.5 | 223.0 |
+| Read | 64 KiB | 8 | 471.0 | 1,193.5 | 1,509.6 |
+| Write | 64 KiB | 8 | 334.3 | 600.3 | 1,165.5 |
+| Read | 1 MiB | 8 | 1,876.2 | 1,616.0 | 2,128.9 |
+| Write | 1 MiB | 8 | 1,416.9 | 1,464.8 | 1,521.6 |
+
+The 4 KiB QD32 p99 was 1.09 ms for reads and 0.94 ms for writes, compared with 1.04 and 0.96 ms on Linux. The 1 MiB QD8 read result was lower in this run. This comparison uses one run per profile.
+
+### Transport interruption
+
+Resetting the test I/O socket while retaining the admin socket produced one Windows read error. The next fio read verified all 32 MiB. Resetting both sockets on the initial VirtIO build produced two consecutive read errors, and Linux logged that the old controller ID was unavailable. The tests used the isolated VirtIO addresses and the scratch namespace only.
+
+The controller-recovery candidate opened a new admin and I/O queue after the Linux target rejected the stale controller ID. The in-flight application request failed and a subsequent 32 MiB read verified the original data. Driver diagnostics recorded one controller rebuild and two replacement TCP sockets. The miniport checks the configured endpoint, namespace geometry and Identify fields before adopting the new association.
+
+Two further controlled tests dropped the I/O socket's return traffic and then allowed part of a response before suppressing the rest. The driver's logs recorded completion after cancellation for the 10-second WSK send deadline and for the 30-second WSK receive deadline, respectively. After each filter was removed, fio verified all 32 MiB again. The receive case also triggered recovery from a rejected duplicate I/O queue. The transport reports failed requests to StorPort and opens fresh connections for later requests. [WSK receive completion and cancellation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wsk/nc-wsk-pfn_wsk_receive)
+
 ## Repeat the comparison
 
 1. On a dedicated Linux target, run `sudo bash linux/nvmet_tcp_lab.sh start <lab-ip>`. This creates the writable scratch namespace on tmpfs. Test only on an isolated network.
