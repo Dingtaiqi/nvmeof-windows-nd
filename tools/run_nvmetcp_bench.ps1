@@ -9,6 +9,7 @@ param(
     [ValidateSet('4k', '64k', '1m')][string[]] $BlockSizes = @('4k', '64k', '1m'),
     [ValidateRange(1, 64)][int[]] $QueueDepths = @(1, 8, 32),
     [ValidateSet('read', 'write')][string[]] $Operations = @('read', 'write'),
+    [ValidateSet(1, 2, 4, 8)][int] $Jobs = 1,
     [string] $Fio,
     [ValidateSet('4k', '64k', '1m')][string] $VerifyBlockSize = '64k'
 )
@@ -16,6 +17,9 @@ param(
 $ErrorActionPreference = 'Stop'
 if (-not $DiskSpd -and -not $Fio) {
     throw 'Supply DiskSpd or fio to run the benchmark.'
+}
+if ($DiskSpd -and $Jobs -ne 1) {
+    throw 'Use fio for workloads with more than one job.'
 }
 $target = Get-ItemProperty 'HKLM:\Software\NVMeoFProbe'
 if ($target.TargetNqn -cne 'nqn.2026-11.dev.ree:nvmetcp-perf') {
@@ -34,7 +38,14 @@ if ($disk.IsBoot -or $disk.IsSystem -or $disk.IsReadOnly -or $disk.PartitionStyl
 $diskSpdExe = if ($DiskSpd) { (Resolve-Path -LiteralPath $DiskSpd).Path }
 $fioExe = if ($Fio) { (Resolve-Path -LiteralPath $Fio).Path }
 $device = "\\.\PhysicalDrive$($disk.Number)"
+$span = "$([int](512 / $Jobs))M"
 $output = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
+[pscustomobject]@{
+    ProcessPriorityClass = (Get-Process -Id $PID).PriorityClass.ToString()
+    Benchmark = if ($diskSpdExe) { 'diskspd' } else { 'fio' }
+    Jobs = $Jobs
+    Seconds = $Seconds
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'run-settings.json') -Encoding UTF8
 $disk | ConvertTo-Json -Depth 2 | Set-Content -LiteralPath (Join-Path $output 'disk.json') -Encoding UTF8
 Get-ItemProperty 'HKLM:\Software\NVMeoFProbe' |
     Select-Object TargetIPv4, TargetPort, TargetNqn, nvmeofnd_chunkkb, nvmeofnd_queues, nvmeofnd_pipelinedepth |
@@ -56,7 +67,8 @@ foreach ($pattern in $Operations) {
             } else {
                 $json = Join-Path $output "fio-$case.json"
                 & $fioExe --name=nvmetcp "--filename=$device" --thread=1 --ioengine=windowsaio --direct=1 `
-                    "--rw=$pattern" "--bs=$block" "--iodepth=$depth" --numjobs=1 --size=512M `
+                    "--rw=$pattern" "--bs=$block" "--iodepth=$depth" "--numjobs=$Jobs" `
+                    "--size=$span" "--offset_increment=$span" --group_reporting=1 `
                     "--runtime=$Seconds" --ramp_time=2 --time_based=1 --lat_percentiles=1 `
                     --output-format=json "--output=$json"
                 if ($LASTEXITCODE -ne 0) { throw "fio failed for $case. See $json" }

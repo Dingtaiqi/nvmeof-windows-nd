@@ -23,7 +23,8 @@ def fio_sample(folder, operation, case):
     result = job[operation]
     rate = result["bw_bytes"] / MIB
     tail = result["lat_ns"]["percentile"]["99.000000"] / 1000
-    return rate, result["iops"], tail
+    jobs = int(job.get("job options", {}).get("numjobs", 1))
+    return rate, result["iops"], tail, jobs
 
 
 def diskspd_sample(folder, operation, case):
@@ -37,14 +38,16 @@ def diskspd_sample(folder, operation, case):
     for bucket in span.findall("Latency/Bucket"):
         if float(bucket.findtext("Percentile")) == 99:
             tail = float(bucket.findtext(f"{prefix}Milliseconds")) * 1000
-            return rate, iops, tail
+            return rate, iops, tail, 1
     raise ValueError(f"Missing p99 latency in {path}")
 
 
 def median_sample(read_sample, folders, operation, case):
     samples = [read_sample(folder, operation, case) for folder in folders]
-    if any(value <= 0 for sample in samples for value in sample):
+    if any(value <= 0 for sample in samples for value in sample[:3]):
         raise ValueError(f"Expected nonzero throughput and latency for {case}")
+    if len({sample[3] for sample in samples}) != 1:
+        raise ValueError(f"Incompatible job counts for {case}")
     return tuple(map(median, zip(*samples)))
 
 
@@ -54,27 +57,31 @@ def main():
     parser.add_argument("--windows", action="append", type=Path, required=True)
     parser.add_argument("--windows-fio", action="store_true",
                         help="use Windows fio JSON instead of DiskSpd XML")
+    parser.add_argument("--block-size", action="append", choices=("4k", "64k", "1m"),
+                        help="compare only the selected block size, repeat for several")
     options = parser.parse_args()
     read_windows = fio_sample if options.windows_fio else diskspd_sample
     rows = []
     for operation, block, depth in itertools.product(
-        ("read", "write"), ("4k", "64k", "1m"), (1, 8, 32)
+        ("read", "write"), options.block_size or ("4k", "64k", "1m"), (1, 8, 32)
     ):
         case = f"{operation}-{block}-qd{depth}"
-        linux, linux_iops, linux_us = median_sample(fio_sample, options.linux, operation, case)
-        windows, windows_iops, windows_us = median_sample(
+        linux, linux_iops, linux_us, jobs = median_sample(fio_sample, options.linux, operation, case)
+        windows, windows_iops, windows_us, windows_jobs = median_sample(
             read_windows, options.windows, operation, case
         )
+        if jobs != windows_jobs:
+            raise ValueError(f"Linux and Windows must use the same job count for {case}")
         rows.append((
             operation, block, depth, f"{linux:.2f}", f"{windows:.2f}",
             f"{100 * windows / linux:.1f}", f"{linux_iops:.1f}", f"{windows_iops:.1f}",
-            f"{linux_us:.1f}", f"{windows_us:.1f}", f"{windows_us / linux_us:.2f}",
+            f"{linux_us:.1f}", f"{windows_us:.1f}", f"{windows_us / linux_us:.2f}", int(jobs),
         ))
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow((
         "operation", "block_size", "queue_depth", "linux_MiB_s", "windows_MiB_s",
         "windows_percent_linux", "linux_iops", "windows_iops", "linux_p99_us",
-        "windows_p99_us", "windows_p99_ratio",
+        "windows_p99_us", "windows_p99_ratio", "jobs",
     ))
     writer.writerows(rows)
 

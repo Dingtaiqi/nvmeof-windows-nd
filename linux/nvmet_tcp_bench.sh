@@ -6,13 +6,15 @@
 set -euo pipefail
 shopt -s nullglob
 
-if [[ $# != 3 || ! "$3" =~ ^[1-9][0-9]*$ ]]; then
-    echo "Usage: sudo $0 target-ip result-directory seconds-per-case" >&2
+if [[ $# -lt 3 || $# -gt 4 || ! "$3" =~ ^[1-9][0-9]*$ || ! "${4:-1}" =~ ^[1248]$ ]]; then
+    echo "Usage: sudo $0 target-ip result-directory seconds-per-case [jobs: 1|2|4|8]" >&2
     exit 2
 fi
 target=$1
 output=$2
 duration=$3
+jobs=${4:-1}
+span_mib=$((512 / jobs))
 nqn=nqn.2026-11.dev.ree:nvmetcp-perf
 
 find_controller() {
@@ -61,7 +63,8 @@ for pattern in read write; do
     for block in 4k 64k 1m; do
         for depth in 1 8 32; do
             fio --name=nvmetcp --filename="$disk" --ioengine=io_uring --direct=1 \
-                --rw="$pattern" --bs="$block" --iodepth="$depth" --numjobs=1 \
+                --rw="$pattern" --bs="$block" --iodepth="$depth" --numjobs="$jobs" \
+                --size="${span_mib}M" --offset_increment="${span_mib}M" --group_reporting=1 \
                 --runtime="$duration" --ramp_time=2 --time_based=1 \
                 --lat_percentiles=1 --output-format=json \
                 --output="$output/fio-$pattern-$block-qd$depth.json"
