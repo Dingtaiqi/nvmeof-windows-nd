@@ -97,23 +97,29 @@ foreach ($pattern in $Operations) {
 if ($fioExe) {
     $result = Join-Path $output 'fio-verify.json'
     $roundLog = $null
+    $firstSeed = 0
     if ($VerifyMinutes -gt 0) {
         $roundLog = [IO.StreamWriter]::new((Join-Path $output 'fio-verify-rounds.jsonl'))
         $roundLog.AutoFlush = $true
+        $firstSeed = Get-Random -Minimum 1 -Maximum 1000000000
     }
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $round = 0
     try {
         do {
+            $verifyOptions = @()
             if ($roundLog) {
                 $current = Get-ScratchDisk
                 if ($current.Number -ne $disk.Number -or $current.Path -cne $disk.Path) {
                     throw 'The scratch disk changed during verification.'
                 }
+                # Verify fresh data on each pass, including fio's per-block seed header.
+                $seed = $firstSeed + $round
+                $verifyOptions = @("--randseed=$seed", '--verify_header_seed=1')
             }
             & $fioExe --name=nvmetcp-windows-verify "--filename=$device" --thread=1 --ioengine=windowsaio --direct=1 `
                 --rw=write "--bs=$VerifyBlockSize" "--iodepth=$VerifyQueueDepth" --size=32M --verify=crc32c --verify_fatal=1 `
-                --do_verify=1 --output-format=json "--output=$result"
+                --do_verify=1 @verifyOptions --output-format=json "--output=$result"
             if ($LASTEXITCODE -ne 0) { throw "fio verification failed. See $result" }
             $job = (Get-Content -LiteralPath $result -Raw | ConvertFrom-Json).jobs[0]
             if ($job.error -ne 0 -or $job.write.io_bytes -ne 32MB -or $job.read.io_bytes -ne 32MB) {
@@ -125,6 +131,7 @@ if ($fioExe) {
                     ElapsedSeconds = [math]::Round($timer.Elapsed.TotalSeconds, 3)
                     BlockSize = $VerifyBlockSize
                     QueueDepth = $VerifyQueueDepth
+                    Seed = $seed
                     ReadBytes = $job.read.io_bytes
                     WrittenBytes = $job.write.io_bytes
                 }
