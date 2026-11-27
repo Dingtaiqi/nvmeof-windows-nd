@@ -46,8 +46,58 @@ name: ci
 # actually needs the wire-format / constant gate (workflow_dispatch).
 on:
   workflow_dispatch:
+    inputs:
+      build_nvmetcp:
+        description: Build the unsigned x64 NVMe/TCP miniport
+        type: boolean
+        default: false
 
 jobs:
+  nvmetcp-miniport:
+    if: inputs.build_nvmetcp
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build with the Windows Driver Kit
+        shell: pwsh
+        env:
+          WDK_PACKAGE_VERSION: '10.0.26100.6584'
+          WDK_PACKAGE_SHA256: C393D03DFB640B5C92F546B32F6770EF68CD3AAF691956E7D66D8E2C28A1B55E
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'nvmetcp-wdk.zip'
+          $kit = Join-Path $env:RUNNER_TEMP 'nvmetcp-wdk'
+          $version = $env:WDK_PACKAGE_VERSION
+          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/$version/microsoft.windows.wdk.x64.$version.nupkg"
+          Invoke-WebRequest -Uri $url -OutFile $package
+          if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne $env:WDK_PACKAGE_SHA256) {
+            throw 'WDK package checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $package -DestinationPath $kit
+          $env:ND_WDK_ROOT = Join-Path $kit 'c'
+          $env:ND_SDK_ROOT = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          $env:ND_D2_OUT = Join-Path $env:RUNNER_TEMP 'nvmetcp-build'
+          & .\src\driver\build_d2.cmd --unsigned --optimized
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $artifact = New-Item -Path (Join-Path $env:RUNNER_TEMP 'nvmetcp-unsigned') -ItemType Directory
+          Copy-Item -LiteralPath (Join-Path $env:ND_D2_OUT 'nvmeofnd2.sys'), '.\src\driver\nvmeofndi2.inf' -Destination $artifact.FullName
+          Get-ChildItem -LiteralPath $artifact.FullName -File | ForEach-Object {
+            $digest = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$digest  $($_.Name)"
+          } | Set-Content -LiteralPath (Join-Path $artifact.FullName 'SHA256SUMS') -Encoding ascii
+
+      - name: Upload the unsigned miniport
+        uses: actions/upload-artifact@v7
+        with:
+          name: nvmetcp-x64-unsigned-${{ github.sha }}
+          path: ${{ runner.temp }}/nvmetcp-unsigned
+          if-no-files-found: error
+          retention-days: 7
+
   wire-and-constants:
     # Pinned on purpose: /W4 /WX is only meaningful against a known compiler, and the
     # image's toolset is recorded below so a drift is visible in the log rather than
