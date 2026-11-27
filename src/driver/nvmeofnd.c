@@ -141,6 +141,8 @@
 #define NVMEOFND_QUEUE_DEPTH  32u
 #define NVMEOFND_MAX_QUEUES   8u
 #define NVMEOFND_MAX_PIPELINE NVMEOF_TCPK_BATCH_MAX
+#define NVMEOFND_READ_WINDOW_MAX (2u * NVMEOFND_CHUNK_MAX)
+#define NVMEOFND_READ_WINDOW_IO_MAX (64u * 1024u)
 
 // The worker waits with a timeout rather than forever, so a stop request can
 // never leave a thread parked on an event that nobody will signal.
@@ -1043,8 +1045,9 @@ static BOOLEAN NvmeofndMergeLength(PNVMEOFND_ENGINE Eng, BOOLEAN Read, ULONG Byt
     return Read ? Bytes <= NVMEOFND_CHUNK_MIN : Bytes > Eng->InlineWriteBytes;
 }
 
-/* Each batch has a single direction and fits the merge buffer. Keep the
- * original requests in FIFO order and combine adjacent, compatible ranges. */
+/* Each batch has a single direction. Only eligible adjacent runs occupy the
+ * merge buffer. Writes total at most 1 MiB and merged reads total 4 KiB per SRB. */
+C_ASSERT(NVMEOFND_MAX_PIPELINE * NVMEOFND_CHUNK_MIN <= NVMEOFND_CHUNK_MAX);
 static NTSTATUS NvmeofndSubmitBatch(PNVMEOFND_ENGINE Eng, PVOID Conn, NVTCPK_CMD* Commands,
                                     const ULONG* Lengths, ULONG Count)
 {
@@ -1174,6 +1177,7 @@ static VOID NvmeofndWorker(PVOID Context)
             ULONG batchBytes = 0;
             BOOLEAN standard = eng->Standard;
             BOOLEAN mixed = FALSE;
+            BOOLEAN readWindow = TRUE;
             NVMEOFND_SLOT deferred = {0};
             NTSTATUS st;
 
@@ -1182,8 +1186,8 @@ static VOID NvmeofndWorker(PVOID Context)
                 NVMEOFND_SLOT sl = { NULL, NULL };
                 BOOLEAN got = FALSE;
                 BOOLEAN isRead = FALSE;
-                BOOLEAN prepared, mixedBatch;
-                ULONG bytes = 0;
+                BOOLEAN prepared, mixedBatch, extendReadWindow;
+                ULONG bytes = 0, batchLimit;
 
                 KeAcquireSpinLock(&eng->Lock, &irql);
                 if (eng->Count != 0) {
@@ -1198,9 +1202,12 @@ static VOID NvmeofndWorker(PVOID Context)
                 }
                 prepared = NvmeofndPrepareRw(eng, sl.Ext, sl.Srb, &cmds[n], &bytes, &isRead);
                 mixedBatch = mixed || (prepared && n != 0 && cmds[n].opcode != batchOp);
+                extendReadWindow = readWindow && standard && isRead &&
+                    bytes <= NVMEOFND_READ_WINDOW_IO_MAX;
+                batchLimit = extendReadWindow ? NVMEOFND_READ_WINDOW_MAX : NVMEOFND_CHUNK_MAX;
                 // Small simple-tagged requests can share a window across directions.
                 // Keep opposite directions on non-overlapping ranges in that window.
-                if (!prepared || batchBytes + bytes > NVMEOFND_CHUNK_MAX ||
+                if (!prepared || batchBytes + bytes > batchLimit ||
                     (mixedBatch && (!standard || batchBytes + bytes > NVMEOF_TCPK_MIXED_BYTES ||
                         !NvmeofndCanMix(sl.Srb, srbs, cmds, lens, n, bytes)))) {
                     if (n != 0 && standard) {
@@ -1216,6 +1223,7 @@ static VOID NvmeofndWorker(PVOID Context)
                     batchOp = cmds[n].opcode;
                 }
                 mixed = mixedBatch;
+                readWindow = extendReadWindow;
                 batchBytes += bytes;
                 srbs[n] = sl.Srb;
                 exts[n] = sl.Ext;

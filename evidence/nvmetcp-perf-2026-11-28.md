@@ -164,6 +164,10 @@ A pure-write candidate collected R2T headers already available in the receive bu
 
 A separate A/B used identical Windows driver binaries and the same backing namespace through two TCP ports. The primary port advertised 16 KiB inline data. The alternate port advertised 64 KiB. At 64 KiB QD32, Windows writes measured 548.0 and 1,103.8 MiB/s respectively. The native Linux sample on the alternate port measured 1,976.6 MiB/s, so Windows reached 55.8% in that configuration. A capture on the alternate port showed 150 visible 64 KiB inline Write capsules. Each A/B run passed the independent Linux readback. To reproduce this on a dedicated target, set the test port's `param_inline_data_size` in configfs before linking the scratch subsystem and use the same port on both initiators. [Linux nvmet configfs port parameters](https://github.com/torvalds/linux/blob/master/drivers/nvme/target/configfs.c)
 
+### Read batch size
+
+A 4 MiB aggregate read-window experiment measured 1,322.4 MiB/s for 64 KiB QD32, up from 1,214.6. It also reduced 1 MiB read throughput at QD8 and QD32 by 12.6% and 10.3%. The integrated limit is 2 MiB for batches containing only reads of at most 64 KiB. With a 32-command queue, this gives the 64 KiB case the tested effective window. Larger reads use the 1 MiB aggregate limit.
+
 ### Extended data verification
 
 The repeat-verification runner completed 95 rounds in 60.49 seconds using 64 KiB blocks and QD8 on Windows. Each round wrote and checked 32 MiB of CRC32C data. Native Linux then verified the final 32 MiB independently. The runner checks the scratch disk path and number before each round and writes progress to `fio-verify-rounds.jsonl`.
