@@ -59,8 +59,9 @@ def nvmetcp_payload(frame, client, target, port):
 
 def observe_payload(payload, sending, logical_block_bytes, counts):
     capsules = 0
+    completions = 0
     while len(payload) >= 24:
-        kind, _, hlen, pdo, plen = struct.unpack_from("<4BI", payload)
+        kind, flags, hlen, pdo, plen = struct.unpack_from("<4BI", payload)
         if not hlen <= plen <= 1024 * 1024 + 128:
             break
         if sending and kind == 4 and hlen == 72 and len(payload) >= hlen:
@@ -89,6 +90,8 @@ def observe_payload(payload, sending, logical_block_bytes, counts):
             if not length or plen != pdo + length:
                 break
             counts["host_data_pdu_bytes"][length] += 1
+        elif not sending and kind == 5 and flags == 0 and hlen == plen == 24 and pdo == 0:
+            completions += 1
         elif not sending and kind == 9 and hlen == plen == 24 and pdo == 0:
             length, = struct.unpack_from("<I", payload, 16)
             if not length:
@@ -99,6 +102,8 @@ def observe_payload(payload, sending, logical_block_bytes, counts):
         payload = payload[plen:]
     if capsules:
         counts["command_capsules_per_tcp_payload"][capsules] += 1
+    if completions:
+        counts["completion_capsules_per_tcp_payload"][completions] += 1
 
 
 def main():
