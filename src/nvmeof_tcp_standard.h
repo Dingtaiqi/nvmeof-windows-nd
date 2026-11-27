@@ -103,4 +103,26 @@ static inline int nvmeofTcpStdRange(uint32_t offset, uint32_t len,
            len <= limit - offset && ((offset | len) & 3u) == 0;
 }
 
+/* Identify Namespace Descriptor List uses a four-byte header per identifier.
+ * Return 1 for a UUID, 0 if absent, and -1 for an invalid descriptor list. */
+static inline int nvmeofTcpStdNamespaceUuid(const uint8_t* list, unsigned bytes,
+                                            uint8_t* uuid)
+{
+    int found = 0;
+    memset(uuid, 0, NVMEOF_NIDT_UUID_LEN);
+    while (bytes >= 4) {
+        unsigned len = list[1];
+        if (len == 0) return found;
+        if (len > bytes - 4) return -1;
+        if (list[0] == NVMEOF_NIDT_UUID) {
+            if (len != NVMEOF_NIDT_UUID_LEN || found) return -1;
+            memcpy(uuid, list + 4, NVMEOF_NIDT_UUID_LEN);
+            found = 1;
+        }
+        list += 4 + len;
+        bytes -= 4 + len;
+    }
+    return bytes == 0 ? found : -1;
+}
+
 #endif /* NVMEOF_TCP_STANDARD_H */

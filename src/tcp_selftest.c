@@ -307,6 +307,32 @@ static void test_standard_tcp(void)
        "transfer range must be contiguous and fit the command");
 }
 
+static void test_namespace_uuid(void)
+{
+    uint8_t list[] = {
+        NVMEOF_NIDT_CSI, 1, 0, 0, NVMEOF_CSI_NVM,
+        NVMEOF_NIDT_UUID, 16, 0, 0,
+        0x13, 0x37, 0x48, 0x59, 0x22, 0x33, 0x15, 0x31,
+        0xf1, 0xe9, 0x37, 0xb2, 0x10, 0xdf, 0xe8, 0x45,
+        0, 0, 0, 0
+    };
+    uint8_t uuid[NVMEOF_NIDT_UUID_LEN];
+    const uint8_t noUuid[NVMEOF_NIDT_UUID_LEN] = {0};
+
+    ok(nvmeofTcpStdNamespaceUuid(list, sizeof(list), uuid) == 1 &&
+       memcmp(uuid, list + 9, sizeof(uuid)) == 0,
+       "namespace UUID can follow another descriptor");
+    ok(nvmeofTcpStdNamespaceUuid(list, 20, uuid) < 0,
+       "a truncated UUID descriptor is rejected");
+    list[6] = 8;
+    ok(nvmeofTcpStdNamespaceUuid(list, sizeof(list), uuid) < 0,
+       "a UUID with the wrong length is rejected");
+    list[6] = 0;
+    ok(nvmeofTcpStdNamespaceUuid(list, sizeof(list), uuid) == 0 &&
+       memcmp(uuid, noUuid, sizeof(uuid)) == 0,
+       "an absent namespace UUID clears the result");
+}
+
 int main(void)
 {
     printf("NVMe/TCP PDU layer self-test\n");
@@ -320,6 +346,7 @@ int main(void)
     test_crc32c();
     test_state_names();
     test_standard_tcp();
+    test_namespace_uuid();
 
     printf("\n============================\n");
     printf("pass %d  fail %d\n", g_pass, g_fail);

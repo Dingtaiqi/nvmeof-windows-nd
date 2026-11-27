@@ -2996,6 +2996,9 @@ NTSTATUS NvtcpIdentify(_In_ PVOID conn, _In_ UINT8 cns, _In_ UINT32 nsid,
         NvtcpkLogF("Identify cns=%u nsid=%u: NVMe status 0x%02X", (unsigned)cns, nsid,
                    (unsigned)nvmeStatus);
         NvtcpkTraceValue(L"nvtcpk_identify_status", (ULONG)nvmeStatus);
+        if (cns == NVMEOF_ID_CNS_NS_DESC_LIST && nvmeStatus == NVMEOF_SC_INVALID_FIELD) {
+            return STATUS_NOT_SUPPORTED;
+        }
         return STATUS_IO_DEVICE_ERROR;
     }
     if (got != NVMEOF_TCPK_MAX_DATA) {

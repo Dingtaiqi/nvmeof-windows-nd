@@ -82,7 +82,7 @@
 // it here is what makes the prototypes below checked against the transport
 // instead of hand-copied.
 #include "nvmeof_tcpk.h"
-#include "../nvmeof_wire.h"
+#include "../nvmeof_tcp_standard.h"
 
 // SCSI opcodes and status codes are defined here rather than pulled from scsi.h, because including
 // both storport.h and scsi.h makes srb.h define its structures twice (measured: a wall of C2011
@@ -348,6 +348,11 @@ typedef struct _NVMEOFND_SLOT {
     ULONGLONG           Stamp;    // QPC at HwStartIo enqueue, for phase A timing
 } NVMEOFND_SLOT;
 
+typedef struct _NVMEOFND_NAMESPACE_ID {
+    UCHAR NguidAndEui64[NVMEOF_NIDT_NGUID_LEN + NVMEOF_NIDT_EUI64_LEN];
+    UCHAR Uuid[NVMEOF_NIDT_UUID_LEN];
+} NVMEOFND_NAMESPACE_ID;
+
 typedef struct _NVMEOFND_ENGINE {
     KSPIN_LOCK      Lock;
     KEVENT          Wake;         // signalled by HwStartIo when a slot is pushed
@@ -368,7 +373,7 @@ typedef struct _NVMEOFND_ENGINE {
     ULONG           LastReopenAttempt;
     ULONG           ControllerReopens;
     NVTCPK_TARGET   ConnectedTarget;
-    UCHAR           NamespaceId[NVMEOF_NIDT_NGUID_LEN + NVMEOF_NIDT_EUI64_LEN];
+    NVMEOFND_NAMESPACE_ID NamespaceId;
     CHAR            ControllerSerial[20];
     ULONG           MaxIoBytes;   // controller MDTS, capped at the miniport limit
     PVOID           IdBuf;        // 4096-byte non-paged Identify buffer
@@ -805,14 +810,29 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, BOOLEAN Reopening)
 
     if (standard) {
         ULONG lbads = (lbaf0 >> 16) & 0xff;
-        const UCHAR* nsId = (const UCHAR*)Eng->IdBuf + NVMEOF_ID_NS_OFF_NGUID;
+        const NVMEOFND_NAMESPACE_ID noIdentity = {0};
+        NVMEOFND_NAMESPACE_ID identity = {0};
+        BOOLEAN hasIdentity;
         if (format > nlbaf || (lbaf0 & 0xffffu) != 0 || (lbads != 9 && lbads != 12)) {
             st = STATUS_NOT_SUPPORTED;
             goto fail;
         }
         blockBytes = 1u << lbads;
-        if (Reopening && (nsze != Eng->Blocks || blockBytes != Eng->BlockBytes ||
-            RtlCompareMemory(nsId, Eng->NamespaceId, sizeof(Eng->NamespaceId)) != sizeof(Eng->NamespaceId) ||
+        RtlCopyMemory(identity.NguidAndEui64, (const UCHAR*)Eng->IdBuf + NVMEOF_ID_NS_OFF_NGUID,
+                      sizeof(identity.NguidAndEui64));
+        st = NvtcpIdentify(conn, NVMEOF_ID_CNS_NS_DESC_LIST, NVMEOFND_NSID, Eng->IdBuf);
+        if (NT_SUCCESS(st)) {
+            if (nvmeofTcpStdNamespaceUuid(Eng->IdBuf, NVMEOF_TCPK_MAX_DATA, identity.Uuid) < 0) {
+                st = STATUS_INVALID_NETWORK_RESPONSE;
+                goto fail;
+            }
+        } else if (st != STATUS_NOT_SUPPORTED) {
+            goto fail;
+        }
+        hasIdentity = RtlCompareMemory(&identity, &noIdentity, sizeof(identity)) != sizeof(identity);
+        NvmeofndTrace(L"TraceNamespaceIdentity", hasIdentity);
+        if (Reopening && (!hasIdentity || nsze != Eng->Blocks || blockBytes != Eng->BlockBytes ||
+            RtlCompareMemory(&identity, &Eng->NamespaceId, sizeof(identity)) != sizeof(identity) ||
             RtlCompareMemory(sn, Eng->ControllerSerial, sizeof(Eng->ControllerSerial)) != sizeof(Eng->ControllerSerial))) {
             st = STATUS_WRONG_VOLUME;
             goto fail;
@@ -822,7 +842,7 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, BOOLEAN Reopening)
         if (!NT_SUCCESS(st)) goto fail;
         Eng->AdminConn = conn;
         Eng->ConnectedTarget = target;
-        RtlCopyMemory(Eng->NamespaceId, nsId, sizeof(Eng->NamespaceId));
+        Eng->NamespaceId = identity;
         RtlCopyMemory(Eng->ControllerSerial, sn, sizeof(Eng->ControllerSerial));
     } else {
         Eng->Conn[0] = conn;

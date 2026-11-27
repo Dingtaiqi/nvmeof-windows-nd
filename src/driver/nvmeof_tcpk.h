@@ -101,7 +101,8 @@ NTSTATUS NvtcpCommand(_In_ PVOID conn, _In_ UINT8 opcode, _In_ UINT32 nsid,
 
 /* Synchronous identify: 4096 bytes of controller (cns = 1, nsid = 0) or namespace
  * (cns = 0, nsid = 1) data.  Returns a translated NTSTATUS: a non-zero NVMe
- * status becomes STATUS_IO_DEVICE_ERROR and is logged with the status code. */
+ * status becomes STATUS_IO_DEVICE_ERROR and is logged with the status code.
+ * For the namespace descriptor list, Invalid Field returns STATUS_NOT_SUPPORTED. */
 NTSTATUS NvtcpIdentify(_In_ PVOID conn, _In_ UINT8 cns, _In_ UINT32 nsid,
                        _Out_writes_bytes_(4096) PVOID out4096);
 
