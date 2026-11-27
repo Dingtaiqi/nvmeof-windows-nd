@@ -23,7 +23,7 @@ def fio_sample(folder, operation, case):
     _, block, depth = case.split("-")
     options = job["job options"]
     expected = {"rw": operation, "bs": block, "iodepth": depth[2:], "direct": "1"}
-    if any(options.get(name) != value for name, value in expected.items()):
+    if any(str(options.get(name, "")).lower() != value for name, value in expected.items()):
         raise ValueError(f"fio workload differs from the result filename in {path}")
     result = job[operation]
     rate = result["bw_bytes"] / MIB
