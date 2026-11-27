@@ -75,11 +75,28 @@ The next candidate declared a 32-request adapter and LUN depth explicitly. A sin
 
 The Windows fio benchmark assigned four jobs a disjoint 128 MiB region each. On the same driver, at eight requests per job, the default Windows task priority (7) measured 11.9 MiB/s. A direct launch measured 35.8 MiB/s in seven seconds, and a 12-second task at normal priority (4) measured 36.5 MiB/s. The direct-launch capture saw 1,352 TCP payloads with eight read capsules each and exactly 2,704 read commands per region. Native Linux with the same four fio regions and depth measured 82.0 MiB/s on e1000e. Queue experiments run under the default background task priority are retained as diagnostic history. [Microsoft Task Scheduler priority documentation](https://learn.microsoft.com/en-us/windows/win32/taskschd/tasksettings-priority)
 
-An ordinary reboot of this test guest left the miniport's root HDC device in Code 10 with status `0xC0000001`. The installed test signature was valid and the package stayed selected. PnP rescan left the failed device unchanged. Disabling and enabling the specific already-failed device after startup ran `DriverEntry`, brought up the TCP connection and restored the 512 MiB scratch disk. This recovers the lab device and leaves automatic boot enumeration unresolved.
+## Boot enumeration
 
-## VirtIO native comparison
+An ordinary reboot of this test guest left the miniport's root HDC device in Code 10 with status `0xC0000001`. The installed test signature was valid and the package stayed selected. PnP rescan left the failed device unchanged. Disabling and enabling the specific already-failed device after startup ran `DriverEntry`, brought up the TCP connection and restored the 512 MiB scratch disk.
 
-The VirtIO path uses a separate internal bridge with one vNIC queue, MTU 1500, and the same two-vCPU target and namespace. Linux fio at 15 seconds per workload measured 53.4, 194.0 and 205.8 MiB/s for 4 KiB reads at QD1, QD8 and QD32. For 1 MiB reads it measured 2,038.9, 2,128.9 and 2,273.6 MiB/s. The full 18-case matrix and 32 MiB CRC32C verification passed. Use results from this path to compare with Windows on VirtIO.
+A diagnostic build with `STOR_FEATURE_VIRTUAL_MINIPORT` and the documented virtual `HwFindAdapter` signature still reproduced Code 10. In a separate reboot, a `Tcpip` dependency still left the device failed. A delayed lab task checked for this exact failed device, a stopped driver and a reachable target, then enabled it after disabling the failed instance. The device returned to problem code zero and completed 6,321 scratch-disk reads in a two-second DiskSpd sample. The delayed recovery remains a lab workaround. [Microsoft virtual miniport initialization documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/initialization-of-storage-virtual-miniport-drivers)
+
+## VirtIO comparison at normal priority
+
+The VirtIO path uses a separate internal bridge with one vNIC queue, MTU 1500, and the same two-vCPU target and namespace. Both clients ran fio 3.41 with one job, direct I/O, a two-second warmup and a 15-second measurement per case. The Windows launcher recorded `Normal`. The Windows driver started with an effective 1 MiB command limit, reported one transport command at a time, and used no `nvmeofnd_chunkkb` override. Both of its NVMe/TCP sockets used the VirtIO interface.
+
+| Operation | Block size | Depth | Linux MiB/s | Windows MiB/s | Windows / Linux |
+|---|---:|---:|---:|---:|---:|
+| Read | 1 MiB | 1 | 2,038.9 | 1,734.5 | 85.1% |
+| Read | 1 MiB | 8 | 2,128.9 | 1,876.2 | 88.1% |
+| Read | 1 MiB | 32 | 2,273.6 | 1,912.0 | 84.1% |
+| Write | 1 MiB | 1 | 1,719.2 | 1,375.2 | 80.0% |
+| Write | 1 MiB | 8 | 1,521.6 | 1,416.9 | 93.1% |
+| Write | 1 MiB | 32 | 1,455.9 | 1,443.9 | 99.2% |
+| Read | 4 KiB | 8 | 194.0 | 40.3 | 20.8% |
+| Write | 4 KiB | 8 | 208.9 | 35.2 | 16.9% |
+
+All 18 cases completed on each client. Windows verified the 32 MiB it wrote using 1 MiB CRC32C units. The native Linux initiator independently verified those same bytes before any further writes. At 1 MiB and QD8 the p99 read latency was 7.37 ms on Windows and 6.91 ms on Linux, and the p99 write latency was 7.18 ms and 6.91 ms respectively.
 
 ## Repeat the comparison
 
@@ -87,7 +104,7 @@ The VirtIO path uses a separate internal bridge with one vNIC queue, MTU 1500, a
 2. For the native comparison, run `sudo bash linux/nvmet_tcp_bench.sh <lab-ip> <new-result-directory> 10` from the Linux initiator. Keep its fio JSON, Identify output and kernel version.
 3. Build the Windows x64 miniport using `src\driver\build_d2.cmd --unsigned --optimized` with WDK 10.0.26100.0. Use `tools\package_nvmetcp_test.ps1` and a local test-signing certificate to build the SYS, INF and CAT package for the isolated Windows VM. [Microsoft driver test-signing documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing)
 4. Before starting the device, use `tools\set_nvmetcp_target.ps1` to configure the IPv4 address, subsystem NQN and a stable host UUID. To use the lab target, supply the NQN `nqn.2026-11.dev.ree:nvmetcp-perf`.
-5. Confirm the Windows scratch disk is raw, 512 MiB and named `NVMeoFND TCP REMOTE LUN`. If the Windows Server storage policy presents it offline and read-only, set those attributes to false for that disk. Set `nvmeofnd_chunkkb` to 1024 in `HKLM\Software\NVMeoFProbe` for the 1 MiB comparison.
+5. Confirm the Windows scratch disk is raw, 512 MiB and named `NVMeoFND TCP REMOTE LUN`. If the Windows Server storage policy presents it offline and read-only, set those attributes to false for that disk. The standard path defaults to the controller's command limit capped at 1 MiB. Check `TraceChunkBytes` for the actual limit and `nvmeofnd_chunkkb` for any live override in `HKLM\Software\NVMeoFProbe`.
 6. On the Windows VM, run `tools\run_nvmetcp_bench.ps1 -DiskSpd <diskspd.exe> -OutputDirectory <new-result-directory> -Seconds 10` from an elevated shell at normal process priority. If launching through Task Scheduler, set priority 4. Use the x64 release of Microsoft DiskSpd. Add `-Fio <fio.exe> -VerifyBlockSize 1m` to verify 32 MiB after the performance run. Supply `-Fio` with no `-DiskSpd` to run the matrix with `windowsaio` and save fio JSON. Keep the benchmark output, launcher priority and driver settings from each run. [Microsoft DiskSpd releases](https://github.com/microsoft/diskspd/releases)
 7. Alternate runs on the two clients with the same namespace contents and host load. Run `python tools/compare_nvmetcp_bench.py --linux <fio-directory> --windows <windows-directory>` for throughput, IOPS and p99 latency per workload. Add `--windows-fio` for a Windows fio directory. Pass either directory flag again to aggregate several runs by median. Record the block size, effective queue depth, durability flags and number of client workers.
 8. To compare multiple workers, pass the job count as the fourth argument to the Linux runner and add `-Jobs <count>` with `-Fio` on Windows. Both split the scratch namespace into equally sized regions and record group statistics. Queue depth in the CSV is per job.

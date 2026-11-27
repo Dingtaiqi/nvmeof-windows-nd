@@ -488,7 +488,7 @@ static ULONGLONG NvmeofndGet64(const UCHAR* p)
 //  transport always puts CDW11 at zero, so SLBA[63:32] is zero: rejected here
 //  rather than silently addressing the wrong blocks.
 // ---------------------------------------------------------------------------
-static ULONG NvmeofndReadChunkBytes(VOID);
+static ULONG NvmeofndReadChunkBytes(ULONG DefaultBytes);
 
 static ULONG NvmeofndNowMs(VOID)
 {
@@ -509,12 +509,14 @@ static VOID NvmeofndRefreshChunk(PNVMEOFND_ENGINE Eng)
         return;
     }
     Eng->ChunkCheckedAt = now;
-    bytes = min(NvmeofndReadChunkBytes(), Eng->MaxIoBytes);
+    bytes = NvmeofndReadChunkBytes(Eng->AdminConn != NULL ? Eng->MaxIoBytes : NVMEOFND_CHUNK_MIN);
+    bytes = min(bytes, Eng->MaxIoBytes);
     bytes -= bytes % Eng->BlockBytes;
     if (bytes != Eng->ChunkBytes) {
         NvmeofndLogF("command size changed live: %u -> %u bytes (nvmeofnd_chunkkb)",
                      Eng->ChunkBytes, bytes);
         Eng->ChunkBytes = bytes;
+        NvmeofndTrace(L"TraceChunkBytes", bytes);
     }
 }
 
@@ -983,8 +985,6 @@ static VOID NvmeofndWorker(PVOID Context)
             UCHAR batchOp = 0;
             ULONG batchBytes = 0;
             BOOLEAN standard = eng->AdminConn != NULL;
-            ULONG batchLimit = standard ? NVMEOFND_MAX_PIPELINE * NVMEOFND_CHUNK_MAX :
-                                         NVMEOFND_CHUNK_MAX;
             NVMEOFND_SLOT deferred = {0};
             NTSTATUS st;
 
@@ -1009,7 +1009,8 @@ static VOID NvmeofndWorker(PVOID Context)
                 // Group one direction so neither peer has to drain a large
                 // receive stream before it can finish sending its workload.
                 if (!NvmeofndPrepareRw(eng, sl.Ext, sl.Srb, &cmds[n], &bytes, &isRead) ||
-                    (n != 0 && (cmds[n].opcode != batchOp || batchBytes + bytes > batchLimit))) {
+                    (n != 0 && (cmds[n].opcode != batchOp ||
+                                batchBytes + bytes > NVMEOFND_CHUNK_MAX))) {
                     if (n != 0 && standard) {
                         // Complete the collected requests before a flush or
                         // another command crosses this batch boundary.
@@ -1161,24 +1162,19 @@ static NTSTATUS NvmeofndStartWorker(PNVMEOFND_ENGINE Eng)
     return STATUS_SUCCESS;
 }
 
-// How many bytes one NVMe READ/WRITE moves.  4 KiB is the old in-capsule
-// behaviour and stays the default, so a boot with the new driver is identical to
-// the one before it.  nvmeofnd_chunkkb = 64 makes one command cover a 64 KiB
-// transfer, whose payload the transport then moves as H2CData/C2HData PDUs.
-// Read at engine attach, which HwInitialize calls: a device restart picks up a
-// new value without unloading the driver.
-
-static ULONG NvmeofndReadChunkBytes(VOID)
+// The live override may reduce the standard controller's command size. The
+// loopback transport starts at its original 4 KiB size.
+static ULONG NvmeofndReadChunkBytes(ULONG DefaultBytes)
 {
     UNICODE_STRING keyName, valueName;
     OBJECT_ATTRIBUTES oa;
     HANDLE key = NULL;
     UCHAR buf[24];
     ULONG len = sizeof(buf);
-    ULONG kb = 4;
+    ULONG kb = DefaultBytes / 1024u;
 
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return NVMEOFND_CHUNK_MIN;
+        return DefaultBytes;
     }
     RtlInitUnicodeString(&keyName, L"\\Registry\\Machine\\Software\\NVMeoFProbe");
     InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -1336,19 +1332,22 @@ static NTSTATUS NvmeofndEngineAttach(PNVMEOFND_EXTENSION Ext)
     NvmeofndTrace(L"TracePipelineDepth", 1);
     NvmeofndLogF("pipeline depth: 1 at boot; nvmeofnd_pipelinedepth is a live knob");
 
+    g_engine->ChunkCheckedAt = 0;
+    if (g_engine->AdminConn != NULL) {
+        g_engine->ChunkBytes = g_engine->MaxIoBytes;
+        NvmeofndRefreshChunk(g_engine);
+    } else {
+        g_engine->ChunkBytes = NVMEOFND_CHUNK_MIN;
+        NvmeofndTrace(L"nvmeofnd_chunkkb", NVMEOFND_CHUNK_MIN / 1024u);
+    }
+    NvmeofndTrace(L"TraceChunkBytes", g_engine->ChunkBytes);
+    NvmeofndLogF("command size at boot: %u bytes; nvmeofnd_chunkkb is re-read live (1 s)",
+                 g_engine->ChunkBytes);
+
     st = NvmeofndStartWorker(g_engine);
     if (!NT_SUCCESS(st)) {
         return st;
     }
-
-    // Boot SAFE: always start at 4 KiB and write that back to the registry, so a
-    // crash caused by a larger live value cannot arm the next boot with it too.
-    // NvmeofndRefreshChunk picks up a live change within a second.
-    g_engine->ChunkBytes = NVMEOFND_CHUNK_MIN;
-    g_engine->ChunkCheckedAt = 0;
-    NvmeofndTrace(L"nvmeofnd_chunkkb", NVMEOFND_CHUNK_MIN / 1024u);
-    NvmeofndLogF("command size at boot: %u bytes; nvmeofnd_chunkkb is re-read live (1 s)",
-                 g_engine->ChunkBytes);
 
     Ext->Eng        = g_engine;
     Ext->Blocks     = g_engine->Blocks;

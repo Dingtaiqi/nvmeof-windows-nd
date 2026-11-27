@@ -92,5 +92,5 @@ if ($fioExe) {
 }
 
 Get-ItemProperty 'HKLM:\Software\NVMeoFProbe' |
-    Select-Object TraceCfgPhysicalPages, TraceQueueDepthConfigured, TracePipelineDepth, TraceBatchPeak |
+    Select-Object TraceCfgPhysicalPages, TraceChunkBytes, TraceQueueDepthConfigured, TracePipelineDepth, TraceBatchPeak |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'driver-queue.json') -Encoding UTF8
