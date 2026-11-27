@@ -115,6 +115,10 @@ The `7426089` driver measured with `nvmeofnd_pipelinedepth=8` reached a peak bat
 
 The 4 KiB QD32 p99 was 1.09 ms for reads and 0.94 ms for writes, compared with 1.04 and 0.96 ms on Linux. The 1 MiB QD8 read result was lower in this run. This comparison uses one run per profile.
 
+### Extended data verification
+
+The repeat-verification runner completed 95 rounds in 60.49 seconds using 64 KiB blocks and QD8 on Windows. Each round wrote and checked 32 MiB of CRC32C data. Native Linux then verified the final 32 MiB independently. The runner checks the scratch disk path and number before each round and writes progress to `fio-verify-rounds.jsonl`.
+
 ### Transport interruption
 
 Resetting the test I/O socket while retaining the admin socket produced one Windows read error. The next fio read verified all 32 MiB. Resetting both sockets on the initial VirtIO build produced two consecutive read errors, and Linux logged that the old controller ID was unavailable. The tests used the isolated VirtIO addresses and the scratch namespace only.
@@ -134,5 +138,6 @@ Two further controlled tests dropped the I/O socket's return traffic and then al
 7. Alternate runs on the two clients with the same namespace contents and host load. Run `python tools/compare_nvmetcp_bench.py --linux <fio-directory> --windows <windows-directory>` for throughput, IOPS and p99 latency per workload. Add `--windows-fio` for a Windows fio directory. Pass either directory flag again to aggregate several runs by median. Record the block size, effective queue depth, durability flags and number of client workers.
 8. To compare multiple workers, pass the job count as the fourth argument to the Linux runner and add `-Jobs <count>` with `-Fio` on Windows. Both split the scratch namespace into equally sized regions and record group statistics. Queue depth in the CSV is per job.
 9. For a short protocol trace, capture the isolated Ethernet tap with `tcpdump -i <tap> -s 1024 -w <capture.pcap> 'host <client-ip> and tcp port 4420'`. Run `python tools/observe_nvmetcp_pcap.py <capture.pcap> --client <client-ip> --target <lab-ip>`. The summary counts visible command, R2T and H2CData headers at TCP payload boundaries. Use `--sector-bytes 512` for a scratch namespace with 512-byte logical blocks.
+10. For extended data verification, add `-VerifyMinutes <minutes>` with `-Fio` on Windows. Keep `fio-verify-rounds.jsonl` and the final `fio-verify.json`. Each successful round records the elapsed time, verification block size and actual bytes written and read.
 
 The standard mode currently supports one namespace and IPv4 with no header or data digests. The scratch workflow reserves this target for performance and data-integrity checks. The original loopback target remains available when `TargetIPv4` is absent.
