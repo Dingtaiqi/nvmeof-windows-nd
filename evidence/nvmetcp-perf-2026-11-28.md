@@ -17,6 +17,16 @@ The performance and latency columns are medians of two runs on each client. At Q
 
 Both Windows matrices finished with a 32 MiB write and CRC32C readback at QD32. The first used 4 KiB blocks and the second used 64 KiB. After each run, the native Linux initiator independently verified all 32 MiB before the next workload wrote data.
 
+The combined driver also passed 90 minutes of repeated CRC32C verification at QD32. Every round wrote and read back 32 MiB with a new verification seed. Windows checked the seed in each block header, and native Linux independently verified the last 32 MiB from each phase before it was overwritten.
+
+| Verification block size | Actual seconds | Completed rounds | Written GiB | Read and verified GiB |
+|---|---:|---:|---:|---:|
+| 4 KiB | 3,600.416 | 4,179 | 130.59 | 130.59 |
+| 64 KiB | 1,800.345 | 2,949 | 92.16 | 92.16 |
+| Total | 5,400.761 | 7,128 | 222.75 | 222.75 |
+
+The same signed SYS also passed the legacy loopback regression on a clean Windows guest. With `TargetIPv4` absent, it connected to the original user-mode target on `127.0.0.1:4421` and enumerated a 512 MiB namespace with 512-byte sectors. Its default pipeline depth was one and its command chunk size was 4 KiB. All four 4 KiB read/write cases at QD1 and QD8 succeeded, followed by a 32 MiB CRC32C write and readback.
+
 In the 30-second 4 KiB random mixed run at QD32 with 70% reads, Windows reached 124.45 MiB/s aggregate (87.09 read and 37.35 write). Linux reached 415.92 MiB/s (290.85 read and 125.07 write). The two use the same fio parameters and one I/O connection. A separate concurrent CRC test verified a previously populated 16 MiB region while writing and verifying a disjoint 16 MiB region. The Windows driver recorded an eight-command mixed batch and native Linux independently verified the resulting 32 MiB.
 
 The exact combined driver recovered when both TCP connections to the scratch controller were reset. The first application read failed, it built a fresh association, and the next read verified all 32 MiB. Two independent fault injections on the scratch I/O connection exercised the 10-second WSK send deadline and the 30-second receive deadline. The driver logged IRP cancellation completion for both cases. Each interrupted read failed and a fresh read verified all 32 MiB after restoring traffic.
@@ -28,6 +38,16 @@ Plain guest reboot still gave Device Manager Code 10 with problem status `0xC000
 One 24-second CPU trace during the repeated 4 KiB verification rounds measured 31.57 idle vCPU seconds out of 48 available. The miniport's worker thread ran for 5.05 CPU seconds. The sampled driver leaf functions included `memcpy` and `NvtcpkBatch`. The trace covers repeated fio invocations, their write and verification phases, and the gaps between rounds. The throughput table comes from the uninstrumented matrices.
 
 A separate capture during 4 KiB verification counted 21,744 visible completion capsules in 2,991 unique target-to-client TCP payloads. Of those payloads, 2,909 carried more than one completion capsule, and the largest group held eight. The combined driver requests completion headers one at a time for inline write batches. The capture measures header grouping at the tap and motivates testing a batched receive for inline completions.
+
+An experimental build used a single receive for available completion headers in pure inline-write batches. Each of two repetitions measured 4 KiB sequential writes for 30 seconds per depth on the same VirtIO profile. The comparison uses the two-run medians.
+
+| 4 KiB write depth | Combined MiB/s | Completion receive candidate MiB/s | Combined p99 ms | Candidate p99 ms |
+|---|---:|---:|---:|---:|
+| QD1 | 37.31 | 35.08 | 0.171 | 0.181 |
+| QD8 | 164.17 | 158.82 | 0.322 | 0.336 |
+| QD32 | 227.09 | 231.24 | 0.819 | 0.827 |
+
+Windows and native Linux independently verified 32 MiB after each candidate run. The QD32 gain was 1.8%, while QD1 and QD8 throughput fell in this comparison. The 90-minute package uses the original receive condition. The candidate patch and both runs are in the local evidence archive.
 
 The tested SYS has SHA-256 `4a8726955e4b16fec7ee897d46fc2805f249b3759d7cd57a83a9b26747ad3203`. It was compiled with MSVC 14.44.35207 and WDK 10.0.26100.0 at `/O2`. The NVMe/TCP C and C++ self-tests each passed 63 checks and the local offline gate passed six suites. The hosted unsigned build's PE `.text` section matched the test-signed SYS byte for byte. [Protocol and constants CI](https://github.com/Dingtaiqi/nvmeof-windows-nd/actions/runs/46072641163) [Hosted x64 miniport build](https://github.com/Dingtaiqi/nvmeof-windows-nd/actions/runs/46073331606)
 
