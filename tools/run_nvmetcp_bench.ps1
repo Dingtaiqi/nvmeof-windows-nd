@@ -8,7 +8,9 @@ param(
     [ValidateRange(1, 3600)][int] $Seconds = 10,
     [ValidateSet('4k', '64k', '1m')][string[]] $BlockSizes = @('4k', '64k', '1m'),
     [ValidateRange(1, 64)][int[]] $QueueDepths = @(1, 8, 32),
-    [ValidateSet('read', 'write')][string[]] $Operations = @('read', 'write')
+    [ValidateSet('read', 'write')][string[]] $Operations = @('read', 'write'),
+    [string] $Fio,
+    [ValidateSet('4k', '64k', '1m')][string] $VerifyBlockSize = '64k'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +29,7 @@ if ($disk.IsBoot -or $disk.IsSystem -or $disk.IsReadOnly -or $disk.PartitionStyl
     throw 'Expected a writable, unpartitioned scratch disk.'
 }
 $diskSpdExe = (Resolve-Path -LiteralPath $DiskSpd).Path
+$fioExe = if ($Fio) { (Resolve-Path -LiteralPath $Fio).Path }
 $output = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $disk | ConvertTo-Json -Depth 2 | Set-Content -LiteralPath (Join-Path $output 'disk.json') -Encoding UTF8
 Get-ItemProperty 'HKLM:\Software\NVMeoFProbe' |
@@ -50,3 +53,20 @@ foreach ($pattern in $Operations) {
         }
     }
 }
+
+if ($fioExe) {
+    $device = "\\.\PhysicalDrive$($disk.Number)"
+    $result = Join-Path $output 'fio-verify.json'
+    & $fioExe --name=nvmetcp-windows-verify "--filename=$device" --thread=1 --ioengine=windowsaio --direct=1 `
+        --rw=write "--bs=$VerifyBlockSize" --iodepth=8 --size=32M --verify=crc32c --verify_fatal=1 `
+        --do_verify=1 --output-format=json "--output=$result"
+    if ($LASTEXITCODE -ne 0) { throw "fio verification failed. See $result" }
+    $job = (Get-Content -LiteralPath $result -Raw | ConvertFrom-Json).jobs[0]
+    if ($job.error -ne 0 -or $job.write.io_bytes -ne 32MB -or $job.read.io_bytes -ne 32MB) {
+        throw 'fio did not verify all 32 MiB of scratch data.'
+    }
+}
+
+Get-ItemProperty 'HKLM:\Software\NVMeoFProbe' |
+    Select-Object TraceCfgPhysicalPages, TraceQueueDepthConfigured, TracePipelineDepth, TraceBatchPeak |
+    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'driver-queue.json') -Encoding UTF8

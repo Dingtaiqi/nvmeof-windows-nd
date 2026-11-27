@@ -25,13 +25,56 @@ The existing local TCP target encodes the common header's PLEN as the payload le
 
 A lab probe opened the Fabrics admin queue, enabled the controller, issued Identify, and opened an I/O queue using the returned controller ID. Linux advertised 16 KiB of inline data. The 4 KiB inline write and the 64 KiB and 1 MiB R2T writes each passed a byte-for-byte readback. Linux used C2HData with the success flag to finish all three reads.
 
+## Windows standard protocol baseline
+
+The Windows Server 2025 guest loaded the test-signed x64 miniport built from `000314e` with `/O2`. StorPort enumerated a raw 512 MiB disk with a 4,096-byte logical sector. DiskSpd 2.3 used one thread, unbuffered sequential I/O, a 2 s warmup and a 10 s measurement. The miniport ran one I/O queue at depth 1 and a maximum NVMe command size of 1 MiB. The application used the queue depths below.
+
+| Operation | Block size | QD1 | QD8 | QD32 |
+|---|---:|---:|---:|---:|
+| Read | 4 KiB | 12.3 | 12.1 | 11.9 |
+| Read | 64 KiB | 73.9 | 73.8 | 75.4 |
+| Read | 1 MiB | 91.1 | 91.8 | 94.2 |
+| Write | 4 KiB | 13.2 | 15.1 | 14.6 |
+| Write | 64 KiB | 56.0 | 76.4 | 74.6 |
+| Write | 1 MiB | 60.5 | 59.8 | 63.3 |
+
+Fio 3.41 using Windows async I/O then wrote and verified 32 MiB of CRC32C data through the miniport. A native Linux NVMe/TCP initiator also verified the Windows-written bytes before starting its comparison run. Both verification jobs returned error 0.
+
+A packet capture during a 1 MiB DiskSpd write recorded 165 write SQEs for 69,632 bytes and 11 for 4,096 bytes. The resulting pattern was 15 commands of 68 KiB and one command of 4 KiB per application I/O. Each 68 KiB R2T produced two H2CData PDUs of 63,488 and 6,144 bytes. StorPort's default of 17 physical pages matches the observed 68 KiB cap. [Microsoft StorPort configuration documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/storport/ns-storport-_port_configuration_information)
+
+## Larger Windows requests and R2T data
+
+The `cf1ef76` build reported 257 physical pages and a 1 MiB maximum application request in StorPort. Its standard H2CData limit follows the controller's advertised maximum up to the size of the current command. A follow-up capture recorded 17 write SQEs, 17 R2Ts and 17 H2CData PDUs, all for exactly 1 MiB.
+
+A five-second Windows QD1 diagnostic sample reached 279.7 MiB/s for 1 MiB writes. The initial Windows matrix measured 60.5 MiB/s for this case, and the paired native Linux run measured 275.5 MiB/s. The five-second sample ran during the packet capture.
+
+A separate single-stream Windows transmit test over the same e1000e bridge sustained 2.215 Gbit/s at the Linux receiver. Windows reported a nominal 1 Gbit/s link speed. The measured TCP transmit rate leaves substantial headroom above the first Windows storage write baseline. [Microsoft NTTTCP usage](https://learn.microsoft.com/en-us/troubleshoot/azure/virtual-network/virtual-network-bandwidth-testing)
+
+The complete 10-second matrix after these changes gave the following 1 MiB results. Windows and Linux also independently read and verified the same 32 MiB of CRC32C data written through the Windows 1 MiB command path.
+
+| Operation | Depth | Windows initial MiB/s | Windows updated MiB/s | Linux MiB/s |
+|---|---:|---:|---:|---:|
+| Read | 1 | 91.1 | 124.1 | 214.1 |
+| Read | 8 | 91.8 | 261.0 | 258.9 |
+| Read | 32 | 94.2 | 262.1 | 271.7 |
+| Write | 1 | 60.5 | 205.8 | 275.5 |
+| Write | 8 | 59.8 | 291.5 | 316.6 |
+| Write | 32 | 63.3 | 281.8 | 316.9 |
+
+The change addresses the large I/O request split. At 4 KiB and QD32, Windows still measured 12.2 MiB/s for reads and 17.1 MiB/s for writes, versus 63.7 and 102.1 MiB/s on the native Linux client. This build serves one command at a time on its I/O queue.
+
+## Windows queue depth diagnosis
+
+The `39cc604` build added CID-based receive dispatch for a batch of standard commands. Setting the live Windows driver value to eight while running DiskSpd at application QD32 initially left the effective TCP queue depth at one. The Windows registry retained the value eight, and a network capture counted 4,501 read commands with no overlap. This run measured 12.6 MiB/s and 3,218 IOPS. The original SCSI Inquiry response had CmdQue clear, and the driver attempted to set the LUN queue depth before discovery. Windows documents the first Inquiry for the LUN as the earliest valid time to set that depth. [SCSI Inquiry fields](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/scsi/ns-scsi-_inquirydata) · [StorPortSetDeviceQueueDepth](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/storport/nf-storport-storportsetdevicequeuedepth)
+
 ## Repeat the comparison
 
 1. On a dedicated Linux target, run `sudo bash linux/nvmet_tcp_lab.sh start <lab-ip>`. This creates the writable scratch namespace on tmpfs. Test only on an isolated network.
 2. For the native comparison, run `sudo bash linux/nvmet_tcp_bench.sh <lab-ip> <new-result-directory> 10` from the Linux initiator. Keep its fio JSON, Identify output and kernel version.
-3. Build the Windows x64 miniport using `src\driver\build_d2.cmd --unsigned --optimized` with WDK 10.0.26100.0. An isolated Windows test VM can use a locally test-signed package. Sign the SYS first, build the INF catalog with Inf2Cat, then sign the CAT. [Microsoft driver test-signing documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing)
+3. Build the Windows x64 miniport using `src\driver\build_d2.cmd --unsigned --optimized` with WDK 10.0.26100.0. Use `tools\package_nvmetcp_test.ps1` and a local test-signing certificate to build the SYS, INF and CAT package for the isolated Windows VM. [Microsoft driver test-signing documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing)
 4. Before starting the device, use `tools\set_nvmetcp_target.ps1` to configure the IPv4 address, subsystem NQN and a stable host UUID. To use the lab target, supply the NQN `nqn.2026-11.dev.ree:nvmetcp-perf`.
-5. On the Windows VM, run `tools\run_nvmetcp_bench.ps1 -DiskSpd <diskspd.exe> -OutputDirectory <new-result-directory> -Seconds 10`. Use the x64 release of [Microsoft DiskSpd](https://github.com/microsoft/diskspd/releases). Keep the XML and driver settings from each run.
-6. Repeat both clients with the same namespace contents and host load. Compare throughput, IOPS and p99 latency per workload. Keep the block size, effective queue depth, durability flags and number of client workers visible in the result.
+5. Confirm the Windows scratch disk is raw, 512 MiB and named `NVMeoFND TCP REMOTE LUN`. If the Windows Server storage policy presents it offline and read-only, set those attributes to false for that disk. Set `nvmeofnd_chunkkb` to 1024 in `HKLM\Software\NVMeoFProbe` for the 1 MiB comparison.
+6. On the Windows VM, run `tools\run_nvmetcp_bench.ps1 -DiskSpd <diskspd.exe> -OutputDirectory <new-result-directory> -Seconds 10`. Use the x64 release of Microsoft DiskSpd. Add `-Fio <fio.exe> -VerifyBlockSize 1m` to verify 32 MiB after the performance run. Keep the XML and driver settings from each run. [Microsoft DiskSpd releases](https://github.com/microsoft/diskspd/releases)
+7. Alternate runs on the two clients with the same namespace contents and host load. Run `python tools/compare_nvmetcp_bench.py --linux <fio-directory> --windows <diskspd-directory>` for throughput, IOPS and p99 latency per workload. Pass either flag again to aggregate several runs by median. Record the block size, effective queue depth, durability flags and number of client workers.
 
 The standard mode currently supports one namespace and IPv4 with no header or data digests. The scratch workflow reserves this target for performance and data-integrity checks. The original loopback target remains available when `TargetIPv4` is absent.

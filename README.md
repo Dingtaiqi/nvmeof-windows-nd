@@ -7,7 +7,12 @@ commands, 64-byte capsules, keyed SGL/STag, RDMA Read/Write, memory registration
 queue pair per I/O queue. **Both ends — initiator and target — are this repository's own
 code.** No third-party NVMe-oF implementation is used anywhere.
 
-> **Current state (2026-10-21).** The active path on this machine is now the **kernel
+> **Standard NVMe/TCP (2026-11-28).** The Windows x64 StorPort miniport connects
+> to stock Linux nvmet-tcp and exposes the remote namespace as a Windows disk.
+> The [Linux/Windows lab results and runbook](evidence/nvmetcp-perf-2026-11-28.md)
+> cover the test-signed build, data verification and matched direct-I/O measurements.
+>
+> **Loopback status (2026-10-21).** The active path on this machine is the **kernel
 > NVMe/TCP** stack (`nvmeofnd2.sys` miniport + the user-mode `nvmeof_tcp.exe` target):
 > `Z:` is a 256 MiB NVMe/TCP volume, 8 queues, 512 KiB commands, ~223 MB/s aggregate on
 > loopback, and `tools/verify_after_reboot.ps1` passes with 0 failures. The RDMA/ND stack

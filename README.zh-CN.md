@@ -7,7 +7,11 @@
 内存注册、每个 I/O 队列独立 queue pair，**initiator 与 target 两端都是我们的代码**，
 没有使用任何第三方 NVMe-oF 实现。
 
-> **当前状态（2026-10-21）**：这台机器上实际可用的是**内核 NVMe/TCP** 路线
+> **标准 NVMe/TCP（2026-11-28）**。Windows x64 StorPort 微端口已能连接 Linux 自带的
+> nvmet-tcp，并将远端命名空间枚举为 Windows 磁盘。测试签名构建、数据校验和两端同拓扑基准
+> 见 [NVMe/TCP 实验记录与复测步骤](evidence/nvmetcp-perf-2026-11-28.md)。
+>
+> **回环测试状态（2026-10-21）**：这台机器上实际可用的是**内核 NVMe/TCP** 路线
 > （`nvmeofnd2.sys` 微端口 + 用户态 `nvmeof_tcp.exe` target）：`Z:` 是 256 MiB 的
 > NVMe/TCP 卷，8 条队列、512 KiB 命令，回环聚合 ~223 MB/s，验收脚本 0 失败。
 > 下面的 RDMA/ND 路线受硬件限制（hypervisor 下 mlx4/WinOF-5.50 的 NDK 提供程序返回
