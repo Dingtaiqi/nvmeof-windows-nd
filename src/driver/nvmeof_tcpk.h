@@ -3,9 +3,8 @@
  *
  * nvmeof_tcpk.h - the public face of the kernel NVMe/TCP transport client.
  *
- * Four functions, deliberately: open a connection, close it, run one command,
- * run an Identify.  Everything about PDUs, handshakes, buffers and IRPs lives in
- * nvmeof_tcpk.c and is not a caller's business.
+ * Opens legacy connections or the admin and I/O queues of a standard
+ * controller. TCP framing, buffers and IRPs live in nvmeof_tcpk.c.
  *
  * The caller owns WSK registration.  This file never calls WskRegister,
  * WskCaptureProviderNPI or WskReleaseProviderNPI: those belong to whoever owns
@@ -14,15 +13,12 @@
  *
  * Calling contract, in the order the traps appear:
  *
- *   - NvtcpOpen may be called at IRQL <= DISPATCH_LEVEL and blocks (with a
- *     timeout) until connected and handshaked, or returns the failure.  *conn is
- *     only touched on success.
+ *   - Run the blocking transport calls at PASSIVE_LEVEL. An open returns a
+ *     connection on success and a failure status otherwise.
  *   - NvtcpCommand / NvtcpIdentify: ONE command at a time per connection.  A
  *     second concurrent caller on the same connection gets STATUS_DEVICE_BUSY
- *     rather than corrupting the shared capsule buffer.  Data moves in-capsule
- *     only, so inBytes and outBytes are both capped at NVMEOF_TCPK_MAX_DATA
- *     (4096); a larger transfer is refused with STATUS_INVALID_BUFFER_SIZE.
- *     A command does not move data in both directions at once.
+ *     rather than corrupting the shared capsule buffer. Up to 1 MiB may move
+ *     per command, in one direction. Identify always transfers 4096 bytes.
  *   - On any NTSTATUS failure the NVMe status in *status is meaningless
  *     (0xFF).  On success it is the completion's status code: 0 = success.
  *   - NvtcpClose is idempotent: a second call finds nothing and returns success.
@@ -50,8 +46,17 @@
 #include <wsk.h>
 #pragma warning(pop)
 
-/* In-capsule data ceiling: one command moves at most this many bytes. */
+/* Identify data size and the legacy in-capsule data ceiling. */
 #define NVMEOF_TCPK_MAX_DATA        4096u
+#define NVMEOF_TCPK_NQN_BYTES       256u
+
+typedef struct _NVTCPK_TARGET {
+    ULONG  ipv4NetworkOrder;
+    USHORT port;
+    UCHAR  hostId[16];
+    CHAR   subsystemNqn[NVMEOF_TCPK_NQN_BYTES];
+    CHAR   hostNqn[NVMEOF_TCPK_NQN_BYTES];
+} NVTCPK_TARGET;
 
 /* The NVMe opcodes and Identify CNS values a caller needs, so the miniport does
  * not hand-copy magic numbers.  Same values the user-mode stack uses. */
@@ -71,13 +76,21 @@ NTSTATUS NvtcpOpen(_In_ WSK_REGISTRATION* reg, _In_ WSK_PROVIDER_NPI* provider,
                    _In_ ULONG ipv4NetworkOrder, _In_ USHORT port,
                    _Out_ PVOID* conn);
 
+/* QID 0 creates and enables a controller and returns its ID in *controllerId.
+ * I/O queues take that ID as input. Keep the admin connection open until the
+ * I/O queues are closed. Call from PASSIVE_LEVEL.
+ */
+NTSTATUS NvtcpOpenStandard(_In_ WSK_REGISTRATION* reg, _In_ WSK_PROVIDER_NPI* provider,
+                           _In_ const NVTCPK_TARGET* target, _In_ USHORT qid,
+                           _Inout_ USHORT* controllerId, _In_ ULONG inlineLimit,
+                           _Out_ PVOID* conn);
+
 /* Close the connection and release everything it owns.  Safe to call twice, and
  * safe to call on a NULL pointer. Bounded by a timeout. */
 NTSTATUS NvtcpClose(_In_ PVOID conn);
 
-/* One NVMe command.  inData/outData may be NULL and must not both be given.
- * bytes must be <= NVMEOF_TCPK_MAX_DATA (in-capsule). Fills *status with the
- * NVMe status code (0 = success). */
+/* One NVMe command. inData/outData may be NULL and must not both be given.
+ * Fills *status with the NVMe status code (0 = success). */
 NTSTATUS NvtcpCommand(_In_ PVOID conn, _In_ UINT8 opcode, _In_ UINT32 nsid,
                       _In_ UINT32 cdw10, _In_ UINT32 cdw12,
                       _In_reads_bytes_opt_(inBytes) PVOID inData, _In_ ULONG inBytes,

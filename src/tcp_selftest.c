@@ -16,7 +16,14 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "nvmeof_tcp.h"
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4505) /* unused target-only helpers in nvmeof_tcp.h */
+#endif
+#include "nvmeof_tcp_standard.h"
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -245,6 +252,61 @@ static void test_state_names(void)
     ok(NVMEOF_TCP_DEFAULT_PORT == 4420, "the default port is 4420, same as the RDMA transport");
 }
 
+static void test_standard_tcp(void)
+{
+    uint8_t pdu[128];
+    uint8_t sqe[64];
+    unsigned align = 0;
+    uint32_t maxH2c = 0;
+    static const uint8_t icReq[128] = {0x00, 0x00, 0x80, 0x00, 0x80};
+    static const uint8_t icResp[128] = {
+        0x01, 0x00, 0x80, 0x00, 0x80, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40, 0x00
+    };
+    static const uint8_t noDataCmd[8] = {0x04, 0, 0x48, 0, 0x48};
+    static const uint8_t inlineCmd[8] = {0x04, 0, 0x48, 0x50, 0x50, 0x04};
+    static const uint8_t padding[8] = {0};
+    static const uint8_t connectSqe[64] = {
+        0x7f, 0x40, 0x34, 0x12, 0x01, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0x00, 0x04, 0, 0, 0, 0, 0, 0x01,
+        0, 0, 2, 0, 63, 0, 4, 0
+    };
+    static const uint8_t propertySqe[64] = {
+        0x7f, 0x40, 0x34, 0x12, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0x5a,
+        0, 0, 0, 0, 0x14, 0, 0, 0,
+        0x01, 0x00, 0x46, 0x00, 0, 0, 0, 0
+    };
+
+    printf("\n== Standard NVMe/TCP ==\n");
+    nvmeofTcpStdIcReq(pdu);
+    okHex(pdu, icReq, sizeof(icReq), "ICReq carries total length and four-byte HPDA");
+    ok(nvmeofTcpStdIcResp(icResp, sizeof(icResp), &align, &maxH2c) == 0 &&
+       align == 12 && maxH2c == 4194304u, "ICResp accepts 12-byte CPDA and MAXH2CDATA");
+    ok(nvmeofTcpStdIcResp(icResp, sizeof(icResp) - 1, &align, &maxH2c) != 0,
+       "a partial ICResp is not accepted");
+    ok(nvmeofTcpStdHeader(pdu, 4, 0, 72, 16, 0) == 72, "no-data capsule is 72 bytes");
+    okHex(pdu, noDataCmd, sizeof(noDataCmd), "no-data capsule sets PDO=0");
+    memset(pdu, 0xaa, sizeof(pdu));
+    ok(nvmeofTcpStdHeader(pdu, 4, 0, 72, 16, 1024) == 80, "inline data starts at CPDA");
+    okHex(pdu, inlineCmd, sizeof(inlineCmd), "inline capsule counts padding in PLEN");
+    okHex(pdu + 72, padding, sizeof(padding), "inline data padding is zero");
+    nvmeofTcpStdConnectSqe(sqe, 0x1234, 2, 63);
+    okHex(sqe, connectSqe, sizeof(sqe), "Fabrics Connect specifies QID and inline SGL");
+    nvmeofTcpStdPropertySqe(sqe, 0x1234, 0, 0x14, 0, 0x00460001);
+    okHex(sqe, propertySqe, sizeof(sqe), "Fabrics Property Set addresses CC");
+    ok(nvmeofTcpStdRange(4096, 4096, 4096, 8192) &&
+       !nvmeofTcpStdRange(0, 4096, 4096, 8192) &&
+       !nvmeofTcpStdRange(4096, 4096, 4096, 4096),
+       "transfer range must be contiguous and fit the command");
+}
+
 int main(void)
 {
     printf("NVMe/TCP PDU layer self-test\n");
@@ -257,6 +319,7 @@ int main(void)
     test_alignment();
     test_crc32c();
     test_state_names();
+    test_standard_tcp();
 
     printf("\n============================\n");
     printf("pass %d  fail %d\n", g_pass, g_fail);

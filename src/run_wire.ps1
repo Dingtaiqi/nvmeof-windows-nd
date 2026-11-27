@@ -19,7 +19,9 @@
 #
 param(
     [string[]] $Toolsets = @(),
-    [switch]   $AllToolsets
+    [switch]   $AllToolsets,
+    [ValidateSet('wire', 'tcp')]
+    [string] $Suite = 'wire'
 )
 $ErrorActionPreference = "Continue"
 $src = $PSScriptRoot            # 脚本自己所在目录：clone 到哪都能跑
@@ -42,8 +44,9 @@ foreach ($ts in $Toolsets) {
     $verArg = if ($ts) { " -vcvars_ver=$ts" } else { "" }
 
     foreach ($lang in @("c", "cpp")) {
-        $exe = "$src\wire_selftest_$lang.exe"
-        $obj = "$src\wire_selftest_$lang.obj"
+        $test = "${Suite}_selftest"
+        $exe = "$src\${test}_$lang.exe"
+        $obj = "$src\${test}_$lang.obj"
         Remove-Item $exe, $obj -ErrorAction SilentlyContinue
         if ($lang -eq "c") {
             $flags = "/TC /W4 /WX"
@@ -51,7 +54,7 @@ foreach ($ts in $Toolsets) {
             $flags = "/TP /W4 /WX /std:c++17 /EHsc"
         }
         $cmd = "call `"$vsdev`" -arch=x64 -no_logo$verArg >nul 2>&1 && cd /d `"$src`" && " +
-               "cl /nologo $flags /I`"$src`" wire_selftest.c /Fe:wire_selftest_$lang.exe /Fo:wire_selftest_$lang.obj"
+               "cl /nologo $flags /I`"$src`" $test.c /Fe:${test}_$lang.exe /Fo:${test}_$lang.obj"
         Write-Host "  ----- as $lang"
         $buildOut = & cmd.exe /c $cmd 2>&1
         $buildRc = $LASTEXITCODE
@@ -72,5 +75,5 @@ foreach ($ts in $Toolsets) {
     }
 }
 
-if ($rc -eq 0) { Write-Host "wire self-test: PASS as both C and C++" }
+if ($rc -eq 0) { Write-Host "$Suite self-test: PASS as both C and C++" }
 exit $rc

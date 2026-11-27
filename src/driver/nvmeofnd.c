@@ -75,12 +75,14 @@
 #include <ntddk.h>
 #include <storport.h>
 #include <stdarg.h>
+#include <ip2string.h>
 
 // The transport's public contract, its NVMe opcodes / Identify CNS values and
 // the WSK headers.  nvmeof_tcpk.h takes care of <ntddk.h> and <wsk.h>; including
 // it here is what makes the prototypes below checked against the transport
 // instead of hand-copied.
 #include "nvmeof_tcpk.h"
+#include "../nvmeof_wire.h"
 
 // SCSI opcodes and status codes are defined here rather than pulled from scsi.h, because including
 // both storport.h and scsi.h makes srb.h define its structures twice (measured: a wall of C2011
@@ -128,11 +130,9 @@
 #define NVMEOFND_MAX_TARGETS  1
 #define NVMEOFND_MAX_LUNS     1
 
-// One NVMe command moves at most 4096 bytes in-capsule, so a transfer is split
-// into 8-block (4 KiB) commands.  The target refuses anything larger with
-// NVME_SC_DATA_XFER_ERR (nvmeof_tcp.c: "bytes > 4096").
-#define NVMEOFND_CHUNK_BYTES  NVMEOF_TCPK_MAX_DATA
-#define NVMEOFND_CHUNK_BLOCKS (NVMEOFND_CHUNK_BYTES / NVMEOFND_BLOCK_BYTES)
+#define NVMEOFND_CHUNK_MIN      4096u
+#define NVMEOFND_CHUNK_MAX      (1024u * 1024u)
+#define NVMEOFND_RW_FUA         (1u << 30)
 
 // Queue depth: StorPort is told 32 outstanding requests per LUN; the queue is
 // twice that so a burst can never be refused in practice.
@@ -358,6 +358,8 @@ typedef struct _NVMEOFND_ENGINE {
     ULONG           PipeDepth;    // SRBs batched per wake (nvmeofnd_pipelinedepth, live)
     ULONG           DepthCheckedAt; // ms of the last live re-read of the depth
     PVOID           Conn[8];      // one NVTCP connection per queue
+    PVOID           AdminConn;    // standard controller's admin queue
+    ULONG           MaxIoBytes;   // controller MDTS, capped at the miniport limit
     PVOID           IdBuf;        // 4096-byte non-paged Identify buffer
     ULONG           Blocks;       // NSZE from Identify CNS=0
     ULONG           BlockBytes;
@@ -503,7 +505,8 @@ static VOID NvmeofndRefreshChunk(PNVMEOFND_ENGINE Eng)
         return;
     }
     Eng->ChunkCheckedAt = now;
-    bytes = NvmeofndReadChunkBytes();
+    bytes = min(NvmeofndReadChunkBytes(), Eng->MaxIoBytes);
+    bytes -= bytes % Eng->BlockBytes;
     if (bytes != Eng->ChunkBytes) {
         NvmeofndLogF("command size changed live: %u -> %u bytes (nvmeofnd_chunkkb)",
                      Eng->ChunkBytes, bytes);
@@ -512,7 +515,7 @@ static VOID NvmeofndRefreshChunk(PNVMEOFND_ENGINE Eng)
 }
 
 static NTSTATUS NvmeofndTransportRw(PNVMEOFND_ENGINE Eng, PVOID Conn, BOOLEAN IsRead, ULONG Lba,
-                                    PUCHAR Buf, ULONG Bytes, UCHAR* NvmeStatus,
+                                    PUCHAR Buf, ULONG Bytes, ULONG Flags, UCHAR* NvmeStatus,
                                     ULONG* Done)
 {
     ULONG off = 0;
@@ -531,18 +534,18 @@ static NTSTATUS NvmeofndTransportRw(PNVMEOFND_ENGINE Eng, PVOID Conn, BOOLEAN Is
         if (chunk > Eng->ChunkBytes) {
             chunk = Eng->ChunkBytes;
         }
-        if ((chunk % NVMEOFND_BLOCK_BYTES) != 0) {
+        if ((chunk % Eng->BlockBytes) != 0) {
             // A partial block cannot be expressed as an NLB; this would be a bug
             // in the CDB parsing above, so refuse instead of writing short.
             return STATUS_INVALID_PARAMETER;
         }
-        blocks = chunk / NVMEOFND_BLOCK_BYTES;
-        cdw12  = (blocks - 1) & 0xFFFFu;
+        blocks = chunk / Eng->BlockBytes;
+        cdw12  = ((blocks - 1) & 0xFFFFu) | Flags;
 
         st = NvtcpCommand(Conn,
                           IsRead ? NVMEOF_TCPK_OPC_READ : NVMEOF_TCPK_OPC_WRITE,
                           NVMEOFND_NSID,
-                          Lba + (off / NVMEOFND_BLOCK_BYTES),
+                          Lba + (off / Eng->BlockBytes),
                           cdw12,
                           IsRead ? NULL : (PVOID)(Buf + off),
                           IsRead ? 0 : chunk,
@@ -569,16 +572,115 @@ static NTSTATUS NvmeofndTransportRw(PNVMEOFND_ENGINE Eng, PVOID Conn, BOOLEAN Is
 //  Bring-up: capture the provider NPI (once), open the connection, Identify
 //  controller, Identify namespace 1, learn the geometry.
 // ---------------------------------------------------------------------------
+static NTSTATUS NvmeofndQueryTargetValue(HANDLE key, PCWSTR name, ULONG type,
+                                         PVOID out, ULONG capacity, PULONG bytes)
+{
+    union {
+        KEY_VALUE_PARTIAL_INFORMATION info;
+        UCHAR bytes[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) +
+                    NVMEOF_TCPK_NQN_BYTES * sizeof(WCHAR)];
+    } storage;
+    UNICODE_STRING valueName;
+    ULONG used;
+    NTSTATUS st;
+
+    RtlInitUnicodeString(&valueName, name);
+    st = ZwQueryValueKey(key, &valueName, KeyValuePartialInformation, &storage.info,
+                         sizeof(storage), &used);
+    if (!NT_SUCCESS(st)) return st;
+    if (storage.info.Type != type || storage.info.DataLength > capacity) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *bytes = storage.info.DataLength;
+    RtlCopyMemory(out, storage.bytes + FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data), *bytes);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NvmeofndQueryAscii(HANDLE key, PCWSTR name, PCHAR out, ULONG capacity)
+{
+    WCHAR source[NVMEOF_TCPK_NQN_BYTES];
+    ULONG bytes, i;
+    NTSTATUS st = NvmeofndQueryTargetValue(key, name, REG_SZ, source, sizeof(source), &bytes);
+    if (!NT_SUCCESS(st)) return st;
+    ULONG chars = bytes / sizeof(WCHAR);
+    if (bytes % sizeof(WCHAR) != 0 || chars < 2 || chars > capacity ||
+        source[chars - 1] != L'\0') return STATUS_INVALID_PARAMETER;
+    for (i = 0; i + 1 < chars; i++) {
+        if (source[i] <= L' ' || source[i] > L'~') return STATUS_INVALID_PARAMETER;
+        out[i] = (CHAR)source[i];
+    }
+    out[i] = '\0';
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NvmeofndReadTarget(NVTCPK_TARGET* target, PBOOLEAN standard)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    CHAR ipv4[16];
+    PCSTR end;
+    IN_ADDR address;
+    ULONG bytes, port = 4420u;
+    HANDLE key;
+    NTSTATUS st;
+
+    RtlZeroMemory(target, sizeof(*target));
+    *standard = FALSE;
+    RtlInitUnicodeString(&name, NVMEOFND_REG_KEY);
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwOpenKey(&key, KEY_READ, &oa);
+    if (st == STATUS_OBJECT_NAME_NOT_FOUND) return STATUS_SUCCESS;
+    if (!NT_SUCCESS(st)) return st;
+
+    st = NvmeofndQueryAscii(key, L"TargetIPv4", ipv4, sizeof(ipv4));
+    if (st == STATUS_OBJECT_NAME_NOT_FOUND) {
+        st = STATUS_SUCCESS;
+        goto done;
+    }
+    if (!NT_SUCCESS(st)) goto done;
+    st = RtlIpv4StringToAddressA(ipv4, TRUE, &end, &address);
+    if (!NT_SUCCESS(st) || *end != '\0' || address.S_un.S_addr == 0) {
+        st = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+    target->ipv4NetworkOrder = address.S_un.S_addr;
+    st = NvmeofndQueryTargetValue(key, L"TargetPort", REG_DWORD, &port, sizeof(port), &bytes);
+    if (st != STATUS_OBJECT_NAME_NOT_FOUND && !NT_SUCCESS(st)) goto done;
+    if ((NT_SUCCESS(st) && bytes != sizeof(port)) || port == 0 || port > 65535u) {
+        st = STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+    target->port = (USHORT)port;
+    st = NvmeofndQueryAscii(key, L"TargetNqn", target->subsystemNqn, NVMEOF_NQN_MAX_LEN + 1u);
+    if (!NT_SUCCESS(st)) goto done;
+    st = NvmeofndQueryAscii(key, L"HostNqn", target->hostNqn, NVMEOF_NQN_MAX_LEN + 1u);
+    if (!NT_SUCCESS(st)) goto done;
+    st = NvmeofndQueryTargetValue(key, L"HostId", REG_BINARY,
+                                  target->hostId, sizeof(target->hostId), &bytes);
+    if (NT_SUCCESS(st) && bytes != sizeof(target->hostId)) st = STATUS_INVALID_PARAMETER;
+    *standard = NT_SUCCESS(st);
+
+done:
+    ZwClose(key);
+    return st;
+}
+
 static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, PULONG OutBlocks)
 {
     NTSTATUS st;
     PVOID conn = NULL;
     ULONGLONG nsze;
-    ULONG nlbaf, flbas, lbaf0;
-    UCHAR rawLbads;
+    ULONG nlbaf, flbas, lbaf0, format, blockBytes = NVMEOFND_BLOCK_BYTES;
+    ULONG inlineLimit = 0;
+    NVTCPK_TARGET target;
+    BOOLEAN standard;
+    USHORT controllerId = 0;
     char sn[21];
     char mn[41];
 
+    st = NvmeofndReadTarget(&target, &standard);
+    if (!NT_SUCCESS(st)) return st;
+    Eng->MaxIoBytes = NVMEOFND_CHUNK_MAX;
     if (!g_registered) {
         NvmeofndLogF("!! WskRegister never succeeded in DriverEntry; cannot open a connection");
         return STATUS_INVALID_DEVICE_STATE;
@@ -599,16 +701,20 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, PULONG OutBlocks)
         NvmeofndLogF("WSK provider NPI already captured (adapter restart): reusing it");
     }
 
-    st = NvtcpOpen(&g_registration, &g_wskProvider, NVMEOFND_TARGET_IPV4,
-                   (USHORT)NVMEOFND_TARGET_PORT, &conn);
+    if (standard) {
+        st = NvtcpOpenStandard(&g_registration, &g_wskProvider, &target, 0,
+                                &controllerId, 0, &conn);
+    } else {
+        st = NvtcpOpen(&g_registration, &g_wskProvider, NVMEOFND_TARGET_IPV4,
+                       (USHORT)NVMEOFND_TARGET_PORT, &conn);
+    }
     NvmeofndTrace(L"TraceNvtcpOpen", (ULONG)st);
-    NvmeofndLogF("NvtcpOpen(127.0.0.1:%u) = 0x%08X conn=%p",
-                 (unsigned)NVMEOFND_TARGET_PORT, (unsigned)st, conn);
+    NvmeofndLogF("NvtcpOpen standard=%u result=0x%08X conn=%p",
+                 (unsigned)standard, (unsigned)st, conn);
     NvmeofndLogFlush();
     if (!NT_SUCCESS(st)) {
         return st;
     }
-    Eng->Conn[0] = conn;
 
     // CNS=1, nsid 0: the controller.  Its model/serial fields are worth logging
     // before the same buffer is overwritten by the namespace Identify below.
@@ -632,6 +738,17 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, PULONG OutBlocks)
     if (!NT_SUCCESS(st)) {
         goto fail;
     }
+    if (standard) {
+        const UCHAR* data = Eng->IdBuf;
+        ULONG ioccsz = NvmeofndGet32(data + NVMEOF_ID_CTRL_OFF_IOCCSZ);
+        ULONG mdts = data[NVMEOF_ID_CTRL_OFF_MDTS];
+        /* The controller is enabled with 4 KiB pages. Large MDTS values
+         * already exceed the miniport's limit, so no large shift is needed. */
+        if (mdts != 0 && mdts < 8) Eng->MaxIoBytes = 4096u << mdts;
+        if (nvmeof_rd16(data + NVMEOF_ID_CTRL_OFF_ICDOFF) == 0 && ioccsz >= 4) {
+            inlineLimit = (min(ioccsz, 4096u) - 4u) * 16u;
+        }
+    }
 
     // CNS=0, nsid 1: the namespace, which is where the real block count lives.
     st = NvtcpIdentify(conn, NVMEOF_TCPK_CNS_NAMESPACE, NVMEOFND_NSID, Eng->IdBuf);
@@ -645,16 +762,16 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, PULONG OutBlocks)
     nsze   = NvmeofndGet64((const UCHAR*)Eng->IdBuf + 0);      // NSZE
     nlbaf  = ((const UCHAR*)Eng->IdBuf)[25];                    // NLBAF (zero based)
     flbas  = ((const UCHAR*)Eng->IdBuf)[26];                    // FLBAS
-    lbaf0  = NvmeofndGet32((const UCHAR*)Eng->IdBuf + 128 + 4 * (flbas & 0x0F));
-    rawLbads = (UCHAR)(lbaf0 & 0xFF);
+    format = (flbas & NVMEOF_ID_NS_FLBAS_LBA_MASK) |
+             ((flbas & NVMEOF_ID_NS_FLBAS_LBA_UMASK) >> NVMEOF_ID_NS_FLBAS_LBA_SHIFT);
+    lbaf0  = NvmeofndGet32((const UCHAR*)Eng->IdBuf + 128 + 4 * format);
 
     NvmeofndTrace(L"TraceNsze", (ULONG)nsze);
     NvmeofndTrace(L"TraceNlbaf", nlbaf);
     NvmeofndTrace(L"TraceFlbas", flbas);
-    NvmeofndTrace(L"TraceLbads", (ULONG)rawLbads);
-    NvmeofndLogF("  namespace 1: NSZE=%llu blocks, NLBAF=%u FLBAS=%u LBADS_byte=%u"
-                 " (target writes its LBAF table off by four; block size is taken as %u)",
-                 nsze, nlbaf, flbas, (unsigned)rawLbads, (unsigned)NVMEOFND_BLOCK_BYTES);
+    NvmeofndTrace(L"TraceLbads", (lbaf0 >> 16) & 0xff);
+    NvmeofndLogF("  namespace 1: NSZE=%llu blocks, NLBAF=%u FLBAS=%u LBAF=0x%08X",
+                 nsze, nlbaf, flbas, lbaf0);
     NvmeofndLogFlush();
 
     if (nsze == 0 || nsze > 0xFFFFFFFFull) {
@@ -666,16 +783,29 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, PULONG OutBlocks)
         goto fail;
     }
 
+    if (standard) {
+        ULONG lbads = (lbaf0 >> 16) & 0xff;
+        if (format > nlbaf || (lbaf0 & 0xffffu) != 0 || (lbads != 9 && lbads != 12)) {
+            st = STATUS_NOT_SUPPORTED;
+            goto fail;
+        }
+        blockBytes = 1u << lbads;
+        st = NvtcpOpenStandard(&g_registration, &g_wskProvider, &target, 1,
+                                &controllerId, inlineLimit, &Eng->Conn[0]);
+        if (!NT_SUCCESS(st)) goto fail;
+        Eng->AdminConn = conn;
+    } else {
+        Eng->Conn[0] = conn;
+    }
     Eng->Blocks     = (ULONG)nsze;
-    Eng->BlockBytes = NVMEOFND_BLOCK_BYTES;
+    Eng->BlockBytes = blockBytes;
     *OutBlocks      = Eng->Blocks;
     return STATUS_SUCCESS;
 
 fail:
     // Nothing else has used the connection yet, so closing it here is the clean
     // path the transport supports (no command in flight, no poisoned wait).
-    (void)NvtcpClose(Eng->Conn[0]);
-    Eng->Conn[0] = NULL;
+    (void)NvtcpClose(conn);
     return st;
 }
 
@@ -838,7 +968,7 @@ static VOID NvmeofndWorker(PVOID Context)
         KeResetEvent(&eng->Wake);
         NvmeofndRefreshDepth(eng);
 
-        if (eng->PipeDepth > 1) {
+        if (eng->AdminConn == NULL && eng->PipeDepth > 1) {
             NVTCPK_CMD cmds[NVMEOFND_MAX_PIPELINE];
             PSCSI_REQUEST_BLOCK srbs[NVMEOFND_MAX_PIPELINE];
             PVOID exts[NVMEOFND_MAX_PIPELINE];
@@ -1033,15 +1163,6 @@ static NTSTATUS NvmeofndStartWorker(PNVMEOFND_ENGINE Eng)
 // transfer, whose payload the transport then moves as H2CData/C2HData PDUs.
 // Read at engine attach, which HwInitialize calls: a device restart picks up a
 // new value without unloading the driver.
-#define NVMEOFND_CHUNK_MIN      4096u
-/* 1 MiB now: the miniport already reports MaximumTransferLength = 1 MiB and the
- * transport takes NVMEOF_TCPK_IO_MAX = 1 MiB, so 512 KiB only forced an internal
- * split of exactly the commands NTFS was already issuing.  A single command is
- * latency-bound (~6 ms per 512 KiB), so doubling the data per command is the
- * cheapest throughput lever there is. */
-#define NVMEOFND_CHUNK_MAX      (1024u * 1024u)
-#define NVMEOFND_MAX_QUEUES     8u
-#define NVMEOFND_MAX_PIPELINE   8u
 
 static ULONG NvmeofndReadChunkBytes(VOID)
 {
@@ -1181,7 +1302,7 @@ static NTSTATUS NvmeofndEngineAttach(PNVMEOFND_EXTENSION Ext)
     // Extra connections = extra commands in flight.  Each one is a separate
     // NVMe/TCP connection, which is exactly how the standard expresses multiple
     // queues; the target already serves each connection in its own thread.
-    g_engine->Queues = NvmeofndReadQueues();
+    g_engine->Queues = g_engine->AdminConn != NULL ? 1 : NvmeofndReadQueues();
     {
         ULONG i;
         for (i = 1; i < g_engine->Queues; i++) {
@@ -1467,6 +1588,7 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
         BOOLEAN isRead = (op == NVMEOFND_OPC_READ6 || op == NVMEOFND_OPC_READ10 ||
                           op == NVMEOFND_OPC_READ16);
         ULONG lba = 0, blocks = 0, bytes;
+        ULONG flags = 0;
         ULONGLONG lba64 = 0;
         NTSTATUS st;
         UCHAR    nvmeStatus = 0xFF;
@@ -1498,8 +1620,7 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
             NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_ERROR);
             return;
         }
-        bytes = blocks * ext->BlockBytes;
-        if (bytes > Srb->DataTransferLength) {
+        if (blocks > Srb->DataTransferLength / ext->BlockBytes) {
             // The host asked for fewer bytes than the CDB implies.  Transfer only
             // whole blocks: an NVMe READ/WRITE cannot express a partial block.
             ULONG fits = Srb->DataTransferLength / ext->BlockBytes;
@@ -1509,15 +1630,20 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
                 return;
             }
             blocks = fits;
-            bytes  = blocks * ext->BlockBytes;
         }
+        bytes = blocks * ext->BlockBytes;
         if (buffer == NULL) {
             NvmeofndSetSense(DeviceExtension, Srb, NVMEOFND_SENSE_ILLEGAL_REQ, 0x20, 0x00);
             NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_ERROR);
             return;
         }
 
-        st = NvmeofndTransportRw(Eng, Conn, isRead, lba, (PUCHAR)buffer, bytes, &nvmeStatus, &done);
+        if (Eng->AdminConn != NULL && op != NVMEOFND_OPC_READ6 &&
+            op != NVMEOFND_OPC_WRITE6 && (cdb[1] & 0x08) != 0) {
+            flags = NVMEOFND_RW_FUA;
+        }
+        st = NvmeofndTransportRw(Eng, Conn, isRead, lba, (PUCHAR)buffer, bytes, flags,
+                                  &nvmeStatus, &done);
         if (!NT_SUCCESS(st)) {
             ext->TransportErrors++;
             NvmeofndLogF("!! %s lba=%u blocks=%u bytes=%u: transport 0x%08X nvme_status=0x%02X"
@@ -1562,6 +1688,11 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
         NTSTATUS st = NvtcpCommand(Conn, NVMEOF_TCPK_OPC_FLUSH, NVMEOFND_NSID,
                                    0, 0, NULL, 0, NULL, 0, &status);
         if (!NT_SUCCESS(st) || status != 0) {
+            if (Eng->AdminConn != NULL) {
+                NvmeofndSetSense(DeviceExtension, Srb, NVMEOFND_SENSE_MEDIUM_ERROR, 0x0C, 0x00);
+                NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_ERROR);
+                return;
+            }
             NvmeofndLogF("SYNC CACHE: NVMe Flush returned 0x%08X status 0x%02X"
                          " (ignored: writes are already synchronous)", (unsigned)st,
                          (unsigned)status);
