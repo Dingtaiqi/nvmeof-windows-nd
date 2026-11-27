@@ -1760,7 +1760,10 @@ static ULONG NvmeofndFindAdapter(PVOID DeviceExtension, PVOID HwContext, PVOID B
     // HwInitialize with no indication which field was unacceptable.  StorPort fills in
     // what it wants for a virtual device; a miniport should state only what it must.
     ConfigInfo->VirtualDevice                  = TRUE;
-    ConfigInfo->MaximumTransferLength          = 1024u * 1024u;
+    ConfigInfo->MaximumTransferLength          = NVMEOFND_CHUNK_MAX;
+    // The miniport maps the SRB buffer in system space. Allow all pages in a
+    // maximum-size transfer, including a partial page at either end.
+    ConfigInfo->NumberOfPhysicalBreaks         = BYTES_TO_PAGES(NVMEOFND_CHUNK_MAX) + 1u;
     ConfigInfo->MaximumNumberOfTargets         = NVMEOFND_MAX_TARGETS;
     ConfigInfo->MaximumNumberOfLogicalUnits    = NVMEOFND_MAX_LUNS;
     ConfigInfo->SrbType                        = SRB_TYPE_SCSI_REQUEST_BLOCK;
@@ -1772,6 +1775,7 @@ static ULONG NvmeofndFindAdapter(PVOID DeviceExtension, PVOID HwContext, PVOID B
 
     NvmeofndTrace(L"TraceCfgVirtual",    ConfigInfo->VirtualDevice ? 1 : 0);
     NvmeofndTrace(L"TraceCfgMaxXfer",    ConfigInfo->MaximumTransferLength);
+    NvmeofndTrace(L"TraceCfgPhysicalPages", ConfigInfo->NumberOfPhysicalBreaks);
     NvmeofndTrace(L"TraceCfgMaxLuns",    ConfigInfo->MaximumNumberOfLogicalUnits);
     NvmeofndTrace(L"TraceCfgMaxTargets", ConfigInfo->MaximumNumberOfTargets);
     NvmeofndTrace(L"TraceFindAdapterDone", 1);
