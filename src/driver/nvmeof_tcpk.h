@@ -103,12 +103,10 @@ NTSTATUS NvtcpCommand(_In_ PVOID conn, _In_ UINT8 opcode, _In_ UINT32 nsid,
 NTSTATUS NvtcpIdentify(_In_ PVOID conn, _In_ UINT8 cns, _In_ UINT32 nsid,
                        _Out_writes_bytes_(4096) PVOID out4096);
 
-/* Batch submission: several commands in flight on ONE connection.  This is what
- * NVMe/TCP calls multiple commands per queue - the caller hands over an array, the
- * transport sends every capsule (and write payload) before reading any response,
- * and then matches responses back by command id.  A batch never reconnects: it
- * fails with STATUS_DEVICE_NOT_READY if the connection is out of step, and the
- * caller falls back to the one-at-a-time path, which owns the reconnect logic. */
+/* Batch submission. Standard I/O queues accept reads or writes of one direction
+ * and match responses by CID. A completed entry remains marked done if a later
+ * entry fails. A standard queue can reconnect before sending a new batch.
+ */
 #define NVMEOF_TCPK_BATCH_MAX       8u
 
 typedef struct _NVTCPK_CMD {

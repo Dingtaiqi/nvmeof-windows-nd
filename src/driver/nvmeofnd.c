@@ -850,6 +850,7 @@ static BOOLEAN NvmeofndPrepareRw(PNVMEOFND_ENGINE Eng, PVOID Ext, PSCSI_REQUEST_
     ULONGLONG lba64 = 0;
     PVOID buffer = NULL;
 
+    if (Srb->Function != SRB_FUNCTION_EXECUTE_SCSI || Srb->CdbLength < 6) return FALSE;
     switch (op) {
     case NVMEOFND_OPC_READ6:
     case NVMEOFND_OPC_WRITE6:
@@ -884,15 +885,8 @@ static BOOLEAN NvmeofndPrepareRw(PNVMEOFND_ENGINE Eng, PVOID Ext, PSCSI_REQUEST_
     if (lba64 > 0xFFFFFFFFull || lba >= ext->Blocks || blocks > (ext->Blocks - lba)) {
         return FALSE;                       // out of range: let ProcessOne reject it
     }
+    blocks = min(blocks, Srb->DataTransferLength / ext->BlockBytes);
     bytes = blocks * ext->BlockBytes;
-    if (bytes > Srb->DataTransferLength) {
-        ULONG fits = Srb->DataTransferLength / ext->BlockBytes;
-        if (fits == 0) {
-            return FALSE;
-        }
-        blocks = fits;
-        bytes  = blocks * ext->BlockBytes;
-    }
     if (bytes == 0 || bytes > Eng->ChunkBytes) {
         return FALSE;                       // needs the chunked path
     }
@@ -905,6 +899,10 @@ static BOOLEAN NvmeofndPrepareRw(PNVMEOFND_ENGINE Eng, PVOID Ext, PSCSI_REQUEST_
     Cmd->nsid   = NVMEOFND_NSID;
     Cmd->cdw10  = lba;
     Cmd->cdw12  = (blocks - 1) & 0xFFFFu;
+    if (Eng->AdminConn != NULL && op != NVMEOFND_OPC_READ6 &&
+        op != NVMEOFND_OPC_WRITE6 && (cdb[1] & 0x08) != 0) {
+        Cmd->cdw12 |= NVMEOFND_RW_FUA;
+    }
     if (isRead) {
         Cmd->outData  = buffer;
         Cmd->outBytes = bytes;
@@ -968,7 +966,7 @@ static VOID NvmeofndWorker(PVOID Context)
         KeResetEvent(&eng->Wake);
         NvmeofndRefreshDepth(eng);
 
-        if (eng->AdminConn == NULL && eng->PipeDepth > 1) {
+        if (eng->PipeDepth > 1) {
             NVTCPK_CMD cmds[NVMEOFND_MAX_PIPELINE];
             PSCSI_REQUEST_BLOCK srbs[NVMEOFND_MAX_PIPELINE];
             PVOID exts[NVMEOFND_MAX_PIPELINE];
@@ -977,8 +975,13 @@ static VOID NvmeofndWorker(PVOID Context)
             ULONG n = 0, i;
             UCHAR batchOp = 0;
             ULONG batchBytes = 0;
+            BOOLEAN standard = eng->AdminConn != NULL;
+            ULONG batchLimit = standard ? NVMEOFND_MAX_PIPELINE * NVMEOFND_CHUNK_MAX :
+                                         NVMEOFND_CHUNK_MAX;
+            NVMEOFND_SLOT deferred = {0};
             NTSTATUS st;
 
+            NvmeofndRefreshChunk(eng);
             while (n < eng->PipeDepth) {
                 NVMEOFND_SLOT sl = { NULL, NULL };
                 BOOLEAN got = FALSE;
@@ -996,22 +999,16 @@ static VOID NvmeofndWorker(PVOID Context)
                 if (!got) {
                     break;
                 }
-                if (!NvmeofndPrepareRw(eng, sl.Ext, sl.Srb, &cmds[n], &bytes, &isRead)) {
-                    NvmeofndProcessOne(eng, sl.Ext, sl.Srb, conn);
-                    continue;
-                }
-                // ONE DIRECTION PER BATCH.  A mixed batch is what deadlocked the
-                // first version: the host sends a Write's payload before reading,
-                // while the target is blocked sending the earlier Read's data that
-                // the host has not read yet - with the default (small) socket
-                // buffers both sides end up waiting for the other.  Reads only send
-                // tiny capsules; Writes only receive tiny completions; mixing them
-                // is what fills both directions.
-                if (n != 0 && cmds[n].opcode != batchOp) {
-                    NvmeofndProcessOne(eng, sl.Ext, sl.Srb, conn);
-                    continue;
-                }
-                if (n != 0 && batchBytes + bytes > 1024u * 1024u) {
+                // Group one direction so neither peer has to drain a large
+                // receive stream before it can finish sending its workload.
+                if (!NvmeofndPrepareRw(eng, sl.Ext, sl.Srb, &cmds[n], &bytes, &isRead) ||
+                    (n != 0 && (cmds[n].opcode != batchOp || batchBytes + bytes > batchLimit))) {
+                    if (n != 0 && standard) {
+                        // Complete the collected requests before a flush or
+                        // another command crosses this batch boundary.
+                        deferred = sl;
+                        break;
+                    }
                     NvmeofndProcessOne(eng, sl.Ext, sl.Srb, conn);
                     continue;
                 }
@@ -1025,13 +1022,11 @@ static VOID NvmeofndWorker(PVOID Context)
                 isReads[n] = isRead;
                 n++;
             }
-            if (n == 0) {
-                // nothing to do this wake
-            } else if (NT_SUCCESS(st = NvtcpkBatch(conn, cmds, n))) {
-                for (i = 0; i < n; i++) {
-                    PNVMEOFND_EXTENSION ext = (PNVMEOFND_EXTENSION)exts[i];
-                    PSCSI_REQUEST_BLOCK srb = srbs[i];
-
+            st = n != 0 ? NvtcpkBatch(conn, cmds, n) : STATUS_SUCCESS;
+            for (i = 0; i < n; i++) {
+                PNVMEOFND_EXTENSION ext = (PNVMEOFND_EXTENSION)exts[i];
+                PSCSI_REQUEST_BLOCK srb = srbs[i];
+                if (NT_SUCCESS(st) || (standard && cmds[i].done)) {
                     if (cmds[i].status != 0) {
                         if (isReads[i]) {
                             NvmeofndSetSense(ext, srb, NVMEOFND_SENSE_MEDIUM_ERROR, 0x11, 0x00);
@@ -1050,12 +1045,7 @@ static VOID NvmeofndWorker(PVOID Context)
                     srb->DataTransferLength = (cmds[i].dataLen != 0) ? cmds[i].dataLen : lens[i];
                     srb->ScsiStatus = NVMEOFND_STAT_GOOD;
                     NvmeofndComplete(ext, srb, SRB_STATUS_SUCCESS);
-                }
-            } else {
-                for (i = 0; i < n; i++) {
-                    PNVMEOFND_EXTENSION ext = (PNVMEOFND_EXTENSION)exts[i];
-                    PSCSI_REQUEST_BLOCK srb = srbs[i];
-
+                } else {
                     ext->TransportErrors++;
                     if (st == STATUS_DEVICE_NOT_READY || st == STATUS_DEVICE_BUSY ||
                         st == STATUS_INVALID_HANDLE) {
@@ -1068,6 +1058,9 @@ static VOID NvmeofndWorker(PVOID Context)
                     }
                     NvmeofndComplete(ext, srb, SRB_STATUS_ERROR);
                 }
+            }
+            if (deferred.Srb != NULL) {
+                NvmeofndProcessOne(eng, deferred.Ext, deferred.Srb, conn);
             }
         } else {
             NVMEOFND_SLOT s = { NULL, NULL };

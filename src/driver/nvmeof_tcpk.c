@@ -1306,71 +1306,90 @@ static NTSTATUS NvtcpkStdSendData(PNVMEOF_TCPK_CONN c, USHORT cid, USHORT tag,
     return STATUS_SUCCESS;
 }
 
-/* Every response, R2T and data PDU has the same fixed 24-byte header, so a
- * single read includes the CID, offsets and lengths needed to validate it.
+typedef struct _NVTCPK_STD_TRANSFER {
+    NVTCPK_CMD* command;
+    ULONG       inSent;
+    USHORT      nvmeStatus;
+    uint64_t    result;
+} NVTCPK_STD_TRANSFER;
+
+static NTSTATUS NvtcpkStdSendCapsule(PNVMEOF_TCPK_CONN c, const UCHAR* sqe,
+                                     const UCHAR* data, ULONG bytes)
+{
+    PUCHAR pdu = c->pduBuf;
+    ULONG pdo = nvmeofTcpStdHeader(pdu, NVMEOF_TCP_CAPSULECMD, 0,
+                                   NVMEOF_TCP_CCMD_HDR_LEN, c->cpda, bytes);
+    RtlCopyMemory(pdu + NVMEOF_TCP_HDR_LEN, sqe, NVMEOF_TCP_SQE_LEN);
+    if (bytes != 0) RtlCopyMemory(pdu + pdo, data, bytes);
+    return NvtcpkSend(c, pdo + bytes);
+}
+
+/* CapsuleResp, R2T and C2HData share a 24-byte header size. Each command
+ * keeps its own transfer offsets because a target may interleave its PDUs.
  */
-static NTSTATUS NvtcpkStdExchange(PNVMEOF_TCPK_CONN c, const UCHAR* sqe,
-                                  const UCHAR* inData, ULONG inBytes, ULONG capsuleBytes,
-                                  UCHAR* outData, ULONG outBytes,
-                                  USHORT* nvmeStatus, uint64_t* result)
+static NTSTATUS NvtcpkStdComplete(PNVMEOF_TCPK_CONN c, NVTCPK_STD_TRANSFER* transfers,
+                                  ULONG count)
 {
     const UCHAR* rsp = c->rspBuf;
-    USHORT cid = nvmeof_rd16(sqe + 2);
-    ULONG sent = capsuleBytes;
-    ULONG received = 0;
-    ULONG pdo = nvmeofTcpStdHeader((PUCHAR)c->pduBuf, NVMEOF_TCP_CAPSULECMD, 0,
-                                   NVMEOF_TCP_CCMD_HDR_LEN, c->cpda, capsuleBytes);
-    NTSTATUS st;
-
-    *nvmeStatus = 0;
-    *result = 0;
-    RtlCopyMemory((PUCHAR)c->pduBuf + NVMEOF_TCP_HDR_LEN, sqe, NVMEOF_TCP_SQE_LEN);
-    if (capsuleBytes != 0) {
-        RtlCopyMemory((PUCHAR)c->pduBuf + pdo, inData, capsuleBytes);
-    }
-    st = NvtcpkSend(c, pdo + capsuleBytes);
-    if (!NT_SUCCESS(st)) return st;
-
-    for (;;) {
+    ULONG pending = count;
+    while (pending != 0) {
         NVMEOF_TCP_HDR hdr;
         ULONG offset, length;
-        st = NvtcpkRecv(c, 0, NVMEOF_TCP_DATA_HDR_LEN);
+        USHORT cid;
+        NVTCPK_CMD* cmd;
+        NVTCPK_STD_TRANSFER* transfer = NULL;
+        NTSTATUS st = NvtcpkRecv(c, 0, NVMEOF_TCP_DATA_HDR_LEN);
         if (!NT_SUCCESS(st)) return st;
         nvmeofTcpReadHdr(rsp, &hdr);
-        if (hdr.hlen != NVMEOF_TCP_DATA_HDR_LEN) return STATUS_INVALID_NETWORK_RESPONSE;
+        if (hdr.hlen != NVMEOF_TCP_DATA_HDR_LEN ||
+            (hdr.type != NVMEOF_TCP_CAPSULERESP && hdr.type != NVMEOF_TCP_R2T &&
+             hdr.type != NVMEOF_TCP_C2HDATA)) {
+            return STATUS_INVALID_NETWORK_RESPONSE;
+        }
+        cid = nvmeof_rd16(rsp + (hdr.type == NVMEOF_TCP_CAPSULERESP ? 20 : 8));
+        for (ULONG i = 0; i < count; i++) {
+            if (transfers[i].command->cid == cid && !transfers[i].command->done) {
+                transfer = &transfers[i];
+                break;
+            }
+        }
+        if (transfer == NULL) return STATUS_INVALID_NETWORK_RESPONSE;
+        cmd = transfer->command;
 
         if (hdr.type == NVMEOF_TCP_CAPSULERESP) {
-            if (hdr.pdo != 0 || hdr.plen != hdr.hlen || hdr.flags != 0 ||
-                nvmeof_rd16(rsp + 20) != cid) {
+            if (hdr.pdo != 0 || hdr.plen != hdr.hlen || hdr.flags != 0) {
                 return STATUS_INVALID_NETWORK_RESPONSE;
             }
-            *nvmeStatus = (USHORT)((nvmeof_rd16(rsp + 22) >> 1) & 0x7ffu);
-            *result = nvmeof_rd64(rsp + 8);
-            if (*nvmeStatus == 0 && (received != outBytes || sent != inBytes)) {
+            transfer->nvmeStatus = (USHORT)((nvmeof_rd16(rsp + 22) >> 1) & 0x7ffu);
+            transfer->result = nvmeof_rd64(rsp + 8);
+            if (transfer->nvmeStatus == 0 &&
+                (cmd->dataLen != cmd->outBytes || transfer->inSent != cmd->inBytes)) {
                 return STATUS_INVALID_NETWORK_RESPONSE;
             }
-            return STATUS_SUCCESS;
+            cmd->status = transfer->nvmeStatus <= 0xffu ? (UCHAR)transfer->nvmeStatus : 0xfeu;
+            cmd->done = TRUE;
+            pending--;
+            continue;
         }
 
-        if (nvmeof_rd16(rsp + 8) != cid) return STATUS_INVALID_NETWORK_RESPONSE;
         offset = nvmeofTcpGet32(rsp, 12);
         length = nvmeofTcpGet32(rsp, 16);
         if (hdr.type == NVMEOF_TCP_R2T) {
             if (hdr.pdo != 0 || hdr.plen != hdr.hlen || hdr.flags != 0 ||
-                !nvmeofTcpStdRange(offset, length, sent, inBytes)) {
+                !nvmeofTcpStdRange(offset, length, transfer->inSent, cmd->inBytes)) {
                 return STATUS_INVALID_NETWORK_RESPONSE;
             }
-            st = NvtcpkStdSendData(c, cid, nvmeof_rd16(rsp + 10), inData, offset, length);
+            st = NvtcpkStdSendData(c, cid, nvmeof_rd16(rsp + 10), cmd->inData, offset, length);
             if (!NT_SUCCESS(st)) return st;
-            sent += length;
+            transfer->inSent += length;
             continue;
         }
 
-        if (hdr.type != NVMEOF_TCP_C2HDATA || hdr.pdo != hdr.hlen ||
-            !nvmeofTcpStdRange(offset, length, received, outBytes) ||
+        if (hdr.pdo != hdr.hlen ||
+            !nvmeofTcpStdRange(offset, length, cmd->dataLen, cmd->outBytes) ||
             hdr.plen != hdr.pdo + length || hdr.plen > NVMEOF_TCPK_RSP_BYTES ||
             (hdr.flags & ~(NVMEOF_TCP_DATA_LAST | NVMEOF_TCP_DATA_SUCCESS)) != 0 ||
-            ((hdr.flags & NVMEOF_TCP_DATA_LAST) != 0) != (received + length == outBytes) ||
+            ((hdr.flags & NVMEOF_TCP_DATA_LAST) != 0) != (offset + length == cmd->outBytes) ||
             ((hdr.flags & NVMEOF_TCP_DATA_SUCCESS) != 0 &&
              (hdr.flags & NVMEOF_TCP_DATA_LAST) == 0)) {
             return STATUS_INVALID_NETWORK_RESPONSE;
@@ -1378,10 +1397,78 @@ static NTSTATUS NvtcpkStdExchange(PNVMEOF_TCPK_CONN c, const UCHAR* sqe,
 
         st = NvtcpkRecv(c, hdr.pdo, length);
         if (!NT_SUCCESS(st)) return st;
-        RtlCopyMemory(outData + offset, rsp + hdr.pdo, length);
-        received += length;
-        if ((hdr.flags & NVMEOF_TCP_DATA_SUCCESS) != 0) return STATUS_SUCCESS;
+        RtlCopyMemory((PUCHAR)cmd->outData + offset, rsp + hdr.pdo, length);
+        cmd->dataLen += length;
+        if ((hdr.flags & NVMEOF_TCP_DATA_SUCCESS) != 0) {
+            cmd->status = 0;
+            cmd->done = TRUE;
+            pending--;
+        }
     }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS NvtcpkStdExchange(PNVMEOF_TCPK_CONN c, const UCHAR* sqe,
+                                  const UCHAR* inData, ULONG inBytes, ULONG capsuleBytes,
+                                  UCHAR* outData, ULONG outBytes,
+                                  USHORT* nvmeStatus, uint64_t* result)
+{
+    NVTCPK_CMD cmd = {0};
+    NVTCPK_STD_TRANSFER transfer = {&cmd, capsuleBytes, 0, 0};
+    NTSTATUS st;
+    cmd.cid = nvmeof_rd16(sqe + 2);
+    cmd.inData = (PVOID)inData;
+    cmd.inBytes = inBytes;
+    cmd.outData = outData;
+    cmd.outBytes = outBytes;
+    st = NvtcpkStdSendCapsule(c, sqe, inData, capsuleBytes);
+    if (NT_SUCCESS(st)) st = NvtcpkStdComplete(c, &transfer, 1);
+    *nvmeStatus = transfer.nvmeStatus;
+    *result = transfer.result;
+    return st;
+}
+
+static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG count)
+{
+    NVTCPK_STD_TRANSFER transfers[NVMEOF_TCPK_BATCH_MAX] = {0};
+    UCHAR sqe[NVMEOF_TCP_SQE_LEN];
+    NTSTATUS st;
+
+    for (ULONG i = 0; i < count; i++) {
+        NVTCPK_CMD* cmd = &cmds[i];
+        if (cmd->opcode != cmds[0].opcode || cmd->inBytes > NVMEOF_TCPK_IO_MAX ||
+            cmd->outBytes > NVMEOF_TCPK_IO_MAX) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if (cmd->opcode == NVMEOF_TCPK_OPC_WRITE) {
+            if (cmd->inData == NULL || cmd->inBytes == 0 || cmd->outBytes != 0) {
+                return STATUS_INVALID_PARAMETER;
+            }
+        } else if (cmd->opcode != NVMEOF_TCPK_OPC_READ || cmd->outData == NULL ||
+                   cmd->outBytes == 0 || cmd->inBytes != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        cmd->done = FALSE;
+        cmd->dataLen = 0;
+        cmd->status = NVMEOF_TCPK_STATUS_UNKNOWN;
+        transfers[i].command = cmd;
+        transfers[i].inSent = cmd->inBytes <= c->inlineLimit ? cmd->inBytes : 0;
+    }
+
+    for (ULONG i = 0; i < count; i++) {
+        NVTCPK_CMD* cmd = &cmds[i];
+        cmd->cid = c->cidNext++;
+        NvtcpkBuildSqe(sqe, cmd->opcode, cmd->cid, cmd->nsid, cmd->cdw10, cmd->cdw12);
+        nvmeofTcpStdSgl(sqe, cmd->inBytes + cmd->outBytes, transfers[i].inSent != 0);
+        st = NvtcpkStdSendCapsule(c, sqe, cmd->inData, transfers[i].inSent);
+        if (!NT_SUCCESS(st)) {
+            c->broken = TRUE;
+            return st;
+        }
+    }
+    st = NvtcpkStdComplete(c, transfers, count);
+    if (!NT_SUCCESS(st)) c->broken = TRUE;
+    return st;
 }
 
 static NTSTATUS NvtcpkStdControl(PNVMEOF_TCPK_CONN c, const UCHAR* sqe,
@@ -2668,6 +2755,7 @@ fail:
 NTSTATUS NvtcpkBatch(PVOID conn, NVTCPK_CMD* cmds, ULONG n)
 {
     PNVMEOF_TCPK_CONN c;
+    NTSTATUS st;
 
     if (n == 0) {
         return STATUS_SUCCESS;
@@ -2684,7 +2772,7 @@ NTSTATUS NvtcpkBatch(PVOID conn, NVTCPK_CMD* cmds, ULONG n)
         NvtcpkDropRef(c);
         return STATUS_DEVICE_NOT_READY;
     }
-    if (c->standard || c->broken || c->needReconnect) {
+    if (!c->standard && (c->broken || c->needReconnect)) {
         NvtcpkLogF("batch: connection %p is out of step; the caller will use the"
                    " single-command path", c);
         NvtcpkDropRef(c);
@@ -2694,6 +2782,21 @@ NTSTATUS NvtcpkBatch(PVOID conn, NVTCPK_CMD* cmds, ULONG n)
         NvtcpkLogF("batch: connection %p is busy with another command", c);
         NvtcpkDropRef(c);
         return STATUS_DEVICE_BUSY;
+    }
+    if (c->standard) {
+        if (c->qid == 0) {
+            st = STATUS_INVALID_DEVICE_STATE;
+        } else {
+            st = STATUS_SUCCESS;
+            if (c->broken || c->needReconnect) {
+                st = NvtcpkReconnect(c, "socket lost before a batch");
+            }
+            if (NT_SUCCESS(st)) st = NvtcpkStdBatch(c, cmds, n);
+        }
+        InterlockedExchange(&c->busy, 0);
+        NvtcpkDropRef(c);
+        NvtcpkLogFlush();
+        return st;
     }
     return NvtcpkBatchEx(c, cmds, n);
 }
