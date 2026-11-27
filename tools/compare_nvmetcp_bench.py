@@ -64,11 +64,17 @@ def main():
                         help="use Windows fio JSON instead of DiskSpd XML")
     parser.add_argument("--block-size", action="append", choices=("4k", "64k", "1m"),
                         help="compare only the selected block size, repeat for several")
+    parser.add_argument("--operation", action="append", choices=("read", "write"),
+                        help="compare only the selected operation, repeat for both")
+    parser.add_argument("--queue-depth", action="append", type=int, choices=(1, 8, 32),
+                        help="compare only the selected depth, repeat for several")
     options = parser.parse_args()
     read_windows = fio_sample if options.windows_fio else diskspd_sample
     rows = []
     for operation, block, depth in itertools.product(
-        ("read", "write"), options.block_size or ("4k", "64k", "1m"), (1, 8, 32)
+        options.operation or ("read", "write"),
+        options.block_size or ("4k", "64k", "1m"),
+        options.queue_depth or (1, 8, 32),
     ):
         case = f"{operation}-{block}-qd{depth}"
         linux, linux_iops, linux_us, jobs = median_sample(fio_sample, options.linux, operation, case)

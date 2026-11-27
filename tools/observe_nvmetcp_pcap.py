@@ -67,12 +67,21 @@ def observe_payload(payload, sending, logical_block_bytes, counts):
             opcode = payload[8]
             sgl_type = payload[47]
             inline = pdo >= hlen and pdo < plen and sgl_type == 0x01
-            if opcode not in (1, 2) or not (inline or (pdo == 0 and plen == hlen and sgl_type == 0x5A)):
+            transport = pdo == 0 and plen == hlen and sgl_type == 0x5A
+            if opcode == 0 and transport:
+                nsid, = struct.unpack_from("<I", payload, 12)
+                if nsid == 0:
+                    break
+                counts["flush_namespace"][nsid] += 1
+            elif opcode not in (1, 2) or not (inline or transport):
                 break
             capsules += 1
             if opcode == 1:
-                nlb, = struct.unpack_from("<H", payload, 56)
-                counts["write_command_bytes"][(nlb + 1) * logical_block_bytes] += 1
+                cdw12, = struct.unpack_from("<I", payload, 56)
+                command_bytes = ((cdw12 & 0xFFFF) + 1) * logical_block_bytes
+                counts["write_command_bytes"][command_bytes] += 1
+                if cdw12 & (1 << 30):
+                    counts["write_fua_command_bytes"][command_bytes] += 1
                 if inline:
                     counts["inline_write_bytes"][plen - pdo] += 1
         elif sending and kind == 6 and hlen == 24 and pdo >= hlen:
