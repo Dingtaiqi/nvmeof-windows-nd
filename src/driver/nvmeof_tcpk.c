@@ -960,9 +960,8 @@ static void NvtcpkDiagDump(PNVMEOF_TCPK_CONN c, const char* why)
     }
 }
 
-/* Send exactly `len` bytes of c->pduBuf.  A connection-oriented WSK send takes
- * the whole buffer, so one call is one PDU - no partial-send loop, because a
- * second copy of bytes the peer already has is silent data corruption. */
+/* Send exactly `len` bytes of c->pduBuf. A connection-oriented WSK send takes
+ * the whole buffer, which can contain more than one complete PDU. */
 static NTSTATUS NvtcpkSend(PNVMEOF_TCPK_CONN c, ULONG len)
 {
     NTSTATUS st;
@@ -1313,15 +1312,14 @@ typedef struct _NVTCPK_STD_TRANSFER {
     uint64_t    result;
 } NVTCPK_STD_TRANSFER;
 
-static NTSTATUS NvtcpkStdSendCapsule(PNVMEOF_TCPK_CONN c, const UCHAR* sqe,
-                                     const UCHAR* data, ULONG bytes)
+static ULONG NvtcpkStdBuildCapsule(PNVMEOF_TCPK_CONN c, PUCHAR pdu, const UCHAR* sqe,
+                                   const UCHAR* data, ULONG bytes)
 {
-    PUCHAR pdu = c->pduBuf;
     ULONG pdo = nvmeofTcpStdHeader(pdu, NVMEOF_TCP_CAPSULECMD, 0,
                                    NVMEOF_TCP_CCMD_HDR_LEN, c->cpda, bytes);
     RtlCopyMemory(pdu + NVMEOF_TCP_HDR_LEN, sqe, NVMEOF_TCP_SQE_LEN);
     if (bytes != 0) RtlCopyMemory(pdu + pdo, data, bytes);
-    return NvtcpkSend(c, pdo + bytes);
+    return pdo + bytes;
 }
 
 /* CapsuleResp, R2T and C2HData share a 24-byte header size. Each command
@@ -1421,7 +1419,7 @@ static NTSTATUS NvtcpkStdExchange(PNVMEOF_TCPK_CONN c, const UCHAR* sqe,
     cmd.inBytes = inBytes;
     cmd.outData = outData;
     cmd.outBytes = outBytes;
-    st = NvtcpkStdSendCapsule(c, sqe, inData, capsuleBytes);
+    st = NvtcpkSend(c, NvtcpkStdBuildCapsule(c, c->pduBuf, sqe, inData, capsuleBytes));
     if (NT_SUCCESS(st)) st = NvtcpkStdComplete(c, &transfer, 1);
     *nvmeStatus = transfer.nvmeStatus;
     *result = transfer.result;
@@ -1432,6 +1430,7 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
 {
     NVTCPK_STD_TRANSFER transfers[NVMEOF_TCPK_BATCH_MAX] = {0};
     UCHAR sqe[NVMEOF_TCP_SQE_LEN];
+    ULONG staged = 0;
     NTSTATUS st;
 
     for (ULONG i = 0; i < count; i++) {
@@ -1457,17 +1456,32 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
 
     for (ULONG i = 0; i < count; i++) {
         NVTCPK_CMD* cmd = &cmds[i];
+        ULONG inlineBytes = transfers[i].inSent;
+        ULONG frameLimit = NVMEOF_TCP_CCMD_HDR_LEN + c->cpda - 1u + inlineBytes;
+        if (frameLimit > c->pduCapacity) {
+            st = STATUS_INVALID_BUFFER_SIZE;
+            goto fail;
+        }
+        if (frameLimit > c->pduCapacity - staged) {
+            st = NvtcpkSend(c, staged);
+            if (!NT_SUCCESS(st)) goto fail;
+            staged = 0;
+        }
         cmd->cid = c->cidNext++;
         NvtcpkBuildSqe(sqe, cmd->opcode, cmd->cid, cmd->nsid, cmd->cdw10, cmd->cdw12);
-        nvmeofTcpStdSgl(sqe, cmd->inBytes + cmd->outBytes, transfers[i].inSent != 0);
-        st = NvtcpkStdSendCapsule(c, sqe, cmd->inData, transfers[i].inSent);
-        if (!NT_SUCCESS(st)) {
-            c->broken = TRUE;
-            return st;
-        }
+        nvmeofTcpStdSgl(sqe, cmd->inBytes + cmd->outBytes, inlineBytes != 0);
+        staged += NvtcpkStdBuildCapsule(c, (PUCHAR)c->pduBuf + staged, sqe,
+                                       cmd->inData, inlineBytes);
     }
+    /* Capsule boundaries are encoded in PLEN. One send lets the target start
+     * several commands without a WSK send completion between capsules. */
+    st = NvtcpkSend(c, staged);
+    if (!NT_SUCCESS(st)) goto fail;
     st = NvtcpkStdComplete(c, transfers, count);
-    if (!NT_SUCCESS(st)) c->broken = TRUE;
+    if (NT_SUCCESS(st)) return st;
+
+fail:
+    c->broken = TRUE;
     return st;
 }
 
