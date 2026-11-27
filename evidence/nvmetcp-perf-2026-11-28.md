@@ -140,6 +140,10 @@ The same signed Windows binary ran at pipeline limits of 32 and 8 on one guest a
 
 At 4 KiB QD32 the larger pipeline improved reads by 21.4% and writes by 30.3%. Windows p99 changed from 1.090 to 1.036 ms for reads, and from 0.930 to 0.815 ms for writes. With one Linux I/O queue the respective p99 latencies were 0.473 and 0.477 ms.
 
+### Adjacent-request merge experiment
+
+One candidate merged compatible consecutive SRBs into larger NVMe commands on the standard queue. At 64 KiB QD32 Windows writes increased from 620.6 to 929.4 MiB/s. At 4 KiB QD32 reads increased from 200.5 to 265.2 MiB/s, and at 4 KiB QD8 writes changed from 163.3 to 112.9 MiB/s. The candidate passed independent Linux readback after the complete matrix. A separate 64 KiB Windows write capture counted 61 visible 64 KiB commands and 61 visible 1 MiB commands. The same sizes appeared in the R2T grants and host data headers. A subsequent 64 KiB verification job at application QD32 wrote and verified 32 MiB on Windows. Native Linux verified the same data.
+
 ### Extended data verification
 
 The repeat-verification runner completed 95 rounds in 60.49 seconds using 64 KiB blocks and QD8 on Windows. Each round wrote and checked 32 MiB of CRC32C data. Native Linux then verified the final 32 MiB independently. The runner checks the scratch disk path and number before each round and writes progress to `fio-verify-rounds.jsonl`.
@@ -171,6 +175,6 @@ A Windows SCSI pass-through test sent WRITE(10) with FUA, SYNCHRONIZE CACHE(10),
 8. To compare multiple workers, pass the job count as the fourth argument to the Linux runner and add `-Jobs <count>` with `-Fio` on Windows. Both split the scratch namespace into equally sized regions and record group statistics. Queue depth in the CSV is per job.
    Pass `1` as the fifth argument to use one native I/O queue, matching the standard Windows transport. `connection.txt` records the requested queue count, target and the kernel's controller queue count when available. The sixth argument selects the TCP port.
 9. For a short protocol trace, capture the isolated Ethernet tap with `tcpdump -i <tap> -s 1024 -w <capture.pcap> 'host <client-ip> and tcp port 4420'`. Run `python tools/observe_nvmetcp_pcap.py <capture.pcap> --client <client-ip> --target <lab-ip>`. The summary counts visible command, R2T and H2CData headers at TCP payload boundaries and decodes Write FUA and Flush. Use `--sector-bytes 512` for a scratch namespace with 512-byte logical blocks.
-10. For extended data verification, add `-VerifyMinutes <minutes>` with `-Fio` on Windows. Keep `fio-verify-rounds.jsonl` and the final `fio-verify.json`. Each successful round records the elapsed time, verification block size and actual bytes written and read.
+10. For extended data verification, add `-VerifyMinutes <minutes>` with `-Fio` on Windows. Set `-VerifyQueueDepth 32` to exercise the deeper queue during verification. Keep `fio-verify-rounds.jsonl` and the final `fio-verify.json`. Each successful round records the elapsed time, block size, queue depth and actual bytes written and read.
 
 The standard mode currently supports one namespace and IPv4 with no header or data digests. The scratch workflow reserves this target for performance and data-integrity checks. The original loopback target remains available when `TargetIPv4` is absent.

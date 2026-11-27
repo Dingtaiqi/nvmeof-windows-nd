@@ -12,7 +12,8 @@ param(
     [ValidateSet(1, 2, 4, 8)][int] $Jobs = 1,
     [string] $Fio,
     [ValidateRange(0, 1440)][int] $VerifyMinutes = 0,
-    [ValidateSet('4k', '64k', '1m')][string] $VerifyBlockSize = '64k'
+    [ValidateSet('4k', '64k', '1m')][string] $VerifyBlockSize = '64k',
+    [ValidateRange(1, 64)][int] $VerifyQueueDepth = 8
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,6 +30,7 @@ $target = Get-ItemProperty 'HKLM:\Software\NVMeoFProbe'
 if ($target.TargetNqn -cne 'nqn.2026-11.dev.ree:nvmetcp-perf') {
     throw 'The driver is not configured for the benchmark namespace.'
 }
+$writesData = [bool]$Fio -or $Operations -contains 'write'
 function Get-ScratchDisk {
     $disks = @(Get-Disk | Where-Object {
         $_.FriendlyName -like 'NVMeoFND*TCP REMOTE LUN*' -and $_.Size -eq 512MB
@@ -37,9 +39,9 @@ function Get-ScratchDisk {
         throw 'Expected exactly one NVMeoFND TCP REMOTE LUN with a capacity of 512 MiB.'
     }
     $candidate = $disks[0]
-    if ($candidate.IsBoot -or $candidate.IsSystem -or $candidate.IsReadOnly -or
+    if ($candidate.IsBoot -or $candidate.IsSystem -or ($writesData -and $candidate.IsReadOnly) -or
         $candidate.IsOffline -or $candidate.PartitionStyle -ne 'RAW') {
-        throw 'Expected an online, writable, unpartitioned scratch disk.'
+        throw 'Expected an online, unpartitioned scratch disk with the requested access.'
     }
     $candidate
 }
@@ -51,10 +53,13 @@ $span = "$([int](512 / $Jobs))M"
 $output = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 [pscustomobject]@{
     ProcessPriorityClass = (Get-Process -Id $PID).PriorityClass.ToString()
+    WindowsVersion = [Environment]::OSVersion.Version.ToString()
+    LogicalProcessors = [Environment]::ProcessorCount
     Benchmark = if ($diskSpdExe) { 'diskspd' } else { 'fio' }
     Jobs = $Jobs
     Seconds = $Seconds
     VerifyMinutes = $VerifyMinutes
+    VerifyQueueDepth = $VerifyQueueDepth
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'run-settings.json') -Encoding UTF8
 $disk | ConvertTo-Json -Depth 2 | Set-Content -LiteralPath (Join-Path $output 'disk.json') -Encoding UTF8
 Get-ItemProperty 'HKLM:\Software\NVMeoFProbe' |
@@ -107,7 +112,7 @@ if ($fioExe) {
                 }
             }
             & $fioExe --name=nvmetcp-windows-verify "--filename=$device" --thread=1 --ioengine=windowsaio --direct=1 `
-                --rw=write "--bs=$VerifyBlockSize" --iodepth=8 --size=32M --verify=crc32c --verify_fatal=1 `
+                --rw=write "--bs=$VerifyBlockSize" "--iodepth=$VerifyQueueDepth" --size=32M --verify=crc32c --verify_fatal=1 `
                 --do_verify=1 --output-format=json "--output=$result"
             if ($LASTEXITCODE -ne 0) { throw "fio verification failed. See $result" }
             $job = (Get-Content -LiteralPath $result -Raw | ConvertFrom-Json).jobs[0]
@@ -119,6 +124,7 @@ if ($fioExe) {
                     Round = ++$round
                     ElapsedSeconds = [math]::Round($timer.Elapsed.TotalSeconds, 3)
                     BlockSize = $VerifyBlockSize
+                    QueueDepth = $VerifyQueueDepth
                     ReadBytes = $job.read.io_bytes
                     WrittenBytes = $job.write.io_bytes
                 }
@@ -131,5 +137,6 @@ if ($fioExe) {
 }
 
 Get-ItemProperty 'HKLM:\Software\NVMeoFProbe' |
-    Select-Object TraceCfgPhysicalPages, TraceChunkBytes, TraceQueueDepthConfigured, TracePipelineDepth, TraceBatchPeak |
+    Select-Object TraceCfgPhysicalPages, TraceChunkBytes, TraceQueueDepthConfigured, TracePipelineDepth, TraceBatchPeak,
+        TraceMergePeak, TraceInlineLimit, nvtcpk_h2c_send_peak_bytes |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'driver-queue.json') -Encoding UTF8
