@@ -200,6 +200,10 @@ static ULONG  g_logDropped = 0;
  * byte-at-a-time appends interleave and every line is garbage. */
 static KSPIN_LOCK g_logLock;
 static LONG       g_logLockInit = 0;
+static volatile LONG g_logVersion;
+static volatile LONG g_logPublished;
+static volatile LONG g_logFlushBusy;
+static char g_logSnapshot[sizeof(g_log)];
 
 static void NvtcpkLogLockInit(void)
 {
@@ -319,47 +323,62 @@ static void NvtcpkLogF(const char* fmt, ...)
     }
     va_end(ap);
     NvtcpkLogRaw("\r\n", 2);
+    InterlockedIncrement(&g_logVersion);
     KeReleaseSpinLock(&g_logLock, irql);
 }
 
-/* Publish the buffer.  Registry calls are PASSIVE_LEVEL only, so a flush from a
- * DISPATCH_LEVEL command path would be a violation - it is remembered as a count
- * and the text stays buffered until a PASSIVE flush carries it out. */
+/* Fast path for success I/O with no new messages. One publisher snapshots
+ * the ring under the spin lock and writes the registry at PASSIVE_LEVEL.
+ * Messages appended during publication leave the generation dirty.
+ */
 static void NvtcpkLogFlush(void)
 {
     UNICODE_STRING keyName, valueName;
     OBJECT_ATTRIBUTES oa;
     HANDLE key = NULL;
     ULONG disp = 0;
+    ULONG bytes, dropped;
+    LONG version;
+    KIRQL irql;
+    NTSTATUS st;
 
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || g_logVersion == g_logPublished) {
         return;
     }
-    if (g_logLen == 0) {
+    if (InterlockedCompareExchange(&g_logFlushBusy, 1, 0) != 0) {
         return;
     }
+    KeAcquireSpinLock(&g_logLock, &irql);
+    bytes = (ULONG)g_logLen;
+    dropped = (ULONG)g_logDropped;
+    version = g_logVersion;
+    RtlCopyMemory(g_logSnapshot, g_log, bytes);
+    g_logSnapshot[bytes] = 0;
+    KeReleaseSpinLock(&g_logLock, irql);
+
     RtlInitUnicodeString(&keyName, NVMEOF_TCPK_REG_KEY);
     InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, 0, &disp))) {
-        return;
-    }
+    st = ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, 0, &disp);
+    if (!NT_SUCCESS(st)) goto done;
+
+    /* Keep the existing log encoding for evidence/dumplogs.ps1. */
     RtlInitUnicodeString(&valueName, L"nvtcpk_log");
-    /* The value is a REG_SZ, so it must be NUL terminated.  After a rollover the byte
-     * past g_logLen is old text, not zero, so write the terminator explicitly instead
-     * of hoping for one.  NvtcpkLogRaw always leaves three bytes of headroom. */
-    g_log[g_logLen] = 0;
-    ZwSetValueKey(key, &valueName, 0, REG_SZ, g_log, (ULONG)g_logLen + 1);
+    st = ZwSetValueKey(key, &valueName, 0, REG_SZ, g_logSnapshot, bytes + 1);
+    if (NT_SUCCESS(st)) InterlockedExchange(&g_logPublished, version);
 
     RtlInitUnicodeString(&valueName, L"nvtcpk_ok");
     {
         ULONG ok = 1;
         ZwSetValueKey(key, &valueName, 0, REG_DWORD, &ok, sizeof(ok));
     }
-    if (g_logDropped != 0) {
+    if (dropped != 0) {
         RtlInitUnicodeString(&valueName, L"nvtcpk_logdropped");
-        ZwSetValueKey(key, &valueName, 0, REG_DWORD, &g_logDropped, sizeof(g_logDropped));
+        ZwSetValueKey(key, &valueName, 0, REG_DWORD, &dropped, sizeof(dropped));
     }
     ZwClose(key);
+
+done:
+    InterlockedExchange(&g_logFlushBusy, 0);
 }
 
 /* One DWORD per interesting fact, so a human does not have to grep the log. */
