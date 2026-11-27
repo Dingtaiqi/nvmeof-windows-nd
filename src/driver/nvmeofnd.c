@@ -775,8 +775,11 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, BOOLEAN Reopening)
          * already exceed the miniport's limit, so no large shift is needed. */
         if (mdts != 0 && mdts < 8) Eng->MaxIoBytes = 4096u << mdts;
         if (nvmeof_rd16(data + NVMEOF_ID_CTRL_OFF_ICDOFF) == 0 && ioccsz >= 4) {
-            inlineLimit = (min(ioccsz, 4096u) - 4u) * 16u;
+            // IOCCSZ counts 16-byte units, including the 64-byte SQE.
+            ULONG units = min(ioccsz, Eng->MaxIoBytes / 16u + 4u);
+            inlineLimit = (units - 4u) * 16u;
         }
+        NvmeofndTrace(L"TraceInlineLimit", inlineLimit);
     }
 
     // CNS=0, nsid 1: the namespace, which is where the real block count lives.

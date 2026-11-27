@@ -629,6 +629,7 @@ typedef struct _NVMEOF_TCPK_CONN {
     USHORT                    controllerId;
     ULONG                     inlineLimit;
     uint32_t                  maxH2c;
+    ULONG                     h2cSendPeak;
     NVTCPK_TARGET             target;
 } NVMEOF_TCPK_CONN, *PNVMEOF_TCPK_CONN;
 
@@ -1063,80 +1064,73 @@ static NTSTATUS NvtcpkSend(PNVMEOF_TCPK_CONN c, ULONG len)
     return st;
 }
 
-/* Receive exactly `want` bytes into c->rspBuf + off.  TCP splits where it likes,
- * so this loops; WSK_FLAG_WAITALL asks the provider to hold the completion until
- * the buffer is full, and the loop is still there for the case where it does not. */
+static NTSTATUS NvtcpkRecvSome(PNVMEOF_TCPK_CONN c, ULONG off, ULONG length,
+                               ULONG flags, PULONG received)
+{
+    const WSK_PROVIDER_CONNECTION_DISPATCH* d = NvtcpkDispatch(c);
+    NTSTATUS st;
+    PIRP irp;
+    WSK_BUF buf;
+    ULONG_PTR bytes;
+
+    if (off > NVMEOF_TCPK_RSP_BYTES || length > NVMEOF_TCPK_RSP_BYTES - off) {
+        c->broken = TRUE;
+        NvtcpkLogF("!! receive of %u bytes at offset %u does not fit the %u-byte PDU buffer",
+                   length, off, (unsigned)NVMEOF_TCPK_RSP_BYTES);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    irp = NvtcpkIrpNew(&c->async);
+    if (irp == NULL) {
+        c->broken = TRUE;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    buf.Mdl = c->rspMdl;
+    buf.Offset = off;
+    buf.Length = length;
+    NvtcpkStepStart(&c->async);
+    st = d->WskReceive(c->socket, &buf, flags, irp);
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_RECV_MS, c->standard ? irp : NULL, "WskReceive");
+    if (st == STATUS_IO_TIMEOUT && (!c->standard || c->async.dead)) {
+        NvtcpkSetPoisoned(c);
+        return st;                      /* IRP, MDL and buffer stay with WSK */
+    }
+    bytes = c->async.info;
+    NvtcpkIrpFree(irp);
+    if (!NT_SUCCESS(st)) {
+        if (NvtcpkIsSocketLoss(st)) c->needReconnect = TRUE;
+        else c->broken = TRUE;
+        NvtcpkLogF("  recv off=%u want=%u st=0x%08X %s info=%u rspMdl=%p mdlBytes=%u",
+                   off, length, (unsigned)st, NvtcpkStatusName(st), (unsigned)bytes,
+                   c->rspMdl, (c->rspMdl != NULL) ? MmGetMdlByteCount(c->rspMdl) : 0);
+        return st;
+    }
+    if (bytes == 0) {
+        c->needReconnect = TRUE;
+        return STATUS_CONNECTION_DISCONNECTED;
+    }
+    if (bytes > length) {
+        c->broken = TRUE;
+        return STATUS_INVALID_NETWORK_RESPONSE;
+    }
+    c->bytesIn += (ULONG)bytes;
+    *received = (ULONG)bytes;
+    return STATUS_SUCCESS;
+}
+
+/* Ask WSK to fill the buffer and handle a short receive. */
 static NTSTATUS NvtcpkRecv(PNVMEOF_TCPK_CONN c, ULONG off, ULONG want)
 {
     ULONG got = 0;
-    const WSK_PROVIDER_CONNECTION_DISPATCH* d = NvtcpkDispatch(c);
-
-    if (want == 0) {
-        return STATUS_SUCCESS;
-    }
     if (off > NVMEOF_TCPK_RSP_BYTES || want > NVMEOF_TCPK_RSP_BYTES - off) {
-        /* Asking for more than the buffer holds means the caller's PDU arithmetic
-         * is wrong, and by this point part of that PDU may already have been
-         * read: the stream can no longer be trusted to be in step. */
         c->broken = TRUE;
-        NvtcpkLogF("!! receive of %u bytes at offset %u does not fit the %u-byte PDU buffer",
-                   want, off, (unsigned)NVMEOF_TCPK_RSP_BYTES);
         return STATUS_INVALID_PARAMETER;
     }
     while (got < want) {
-        NTSTATUS st;
-        PIRP irp;
-        WSK_BUF buf;
-        ULONG n;
-
-        irp = NvtcpkIrpNew(&c->async);
-        if (irp == NULL) {
-            c->broken = TRUE;       /* part of the PDU is already consumed */
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        buf.Mdl = c->rspMdl;
-        buf.Offset = off + got;
-        buf.Length = want - got;
-        NvtcpkStepStart(&c->async);
-        st = d->WskReceive(c->socket, &buf, WSK_FLAG_WAITALL, irp);
-        st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_RECV_MS, c->standard ? irp : NULL, "WskReceive");
-        if (st == STATUS_IO_TIMEOUT && (!c->standard || c->async.dead)) {
-            NvtcpkSetPoisoned(c);
-            return st;                  /* IRP, MDL and buffer stay with WSK */
-        }
-        if (!NT_SUCCESS(st)) {
-            NvtcpkIrpFree(irp);
-            if (NvtcpkIsSocketLoss(st)) {
-                /* The socket itself is gone, so there is no stream left to be out
-                 * of step: the next command on a fresh connection starts clean.
-                 * The command being read, however, is lost - its bytes are not
-                 * coming back - so this call still fails. */
-                c->needReconnect = TRUE;
-            } else {
-                c->broken = TRUE;
-            }
-            NvtcpkLogF("  recv off=%u want=%u st=0x%08X %s info=%u rspMdl=%p mdlBytes=%u",
-                       off, want, (unsigned)st, NvtcpkStatusName(st),
-                       (unsigned)c->async.info, c->rspMdl,
-                       (c->rspMdl != NULL) ? MmGetMdlByteCount(c->rspMdl) : 0);
-            return st;
-        }
-        n = (ULONG)c->async.info;
-        NvtcpkIrpFree(irp);
-        if (n == 0) {
-            /* A zero-byte completion on a stream socket means the peer closed its
-             * side.  A fresh connection is in step again; this command is not. */
-            c->needReconnect = TRUE;
-            NvtcpkLogF("  recv: the peer closed the connection (0 bytes) after %u of %u"
-                       " wanted; the connection will be re-established", got, want);
-            return STATUS_CONNECTION_DISCONNECTED;
-        }
-        if (n > want - got) {
-            c->broken = TRUE;
-            return STATUS_INVALID_NETWORK_RESPONSE;
-        }
-        got += n;
-        c->bytesIn += n;
+        ULONG received;
+        NTSTATUS st = NvtcpkRecvSome(c, off + got, want - got, WSK_FLAG_WAITALL, &received);
+        if (!NT_SUCCESS(st)) return st;
+        got += received;
     }
     return STATUS_SUCCESS;
 }
@@ -1295,26 +1289,45 @@ static NTSTATUS NvtcpkStdHandshake(PNVMEOF_TCPK_CONN c)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS NvtcpkStdSendData(PNVMEOF_TCPK_CONN c, USHORT cid, USHORT tag,
-                                 const UCHAR* data, ULONG start, ULONG length)
+static NTSTATUS NvtcpkStdFlushData(PNVMEOF_TCPK_CONN c, ULONG bytes)
 {
-    PUCHAR buf = c->pduBuf;
+    NTSTATUS st = NvtcpkSend(c, bytes);
+    if (NT_SUCCESS(st) && c->h2cSendPeak < bytes) {
+        c->h2cSendPeak = bytes;
+        NvtcpkTraceValue(L"nvtcpk_h2c_send_peak_bytes", bytes);
+    }
+    return st;
+}
+
+static NTSTATUS NvtcpkStdStageData(PNVMEOF_TCPK_CONN c, USHORT cid, USHORT tag,
+                                  const UCHAR* data, ULONG start, ULONG length,
+                                  PULONG staged)
+{
     ULONG offset = start;
     ULONG end = start + length;
     ULONG maxData = min(c->maxH2c, NVMEOF_TCPK_IO_MAX);
+    ULONG pdo = ((NVMEOF_TCP_DATA_HDR_LEN + c->cpda - 1u) / c->cpda) * c->cpda;
     while (offset != end) {
         ULONG bytes = min(maxData, end - offset);
+        ULONG frameBytes = pdo + bytes;
         UCHAR flags = bytes == end - offset ? NVMEOF_TCP_DATA_LAST : 0;
-        ULONG pdo = nvmeofTcpStdHeader(buf, NVMEOF_TCP_H2CDATA, flags,
-                                      NVMEOF_TCP_DATA_HDR_LEN, c->cpda, bytes);
+        PUCHAR buf;
+        if (frameBytes > c->pduCapacity) return STATUS_INVALID_BUFFER_SIZE;
+        if (frameBytes > c->pduCapacity - *staged) {
+            NTSTATUS st = NvtcpkStdFlushData(c, *staged);
+            if (!NT_SUCCESS(st)) return st;
+            *staged = 0;
+        }
+        buf = (PUCHAR)c->pduBuf + *staged;
+        nvmeofTcpStdHeader(buf, NVMEOF_TCP_H2CDATA, flags,
+                           NVMEOF_TCP_DATA_HDR_LEN, c->cpda, bytes);
         nvmeof_wr16(buf + 8, cid);
         nvmeof_wr16(buf + 10, tag);
         nvmeofTcpPut32(buf, 12, offset);
         nvmeofTcpPut32(buf, 16, bytes);
         nvmeofTcpPut32(buf, 20, 0);
         RtlCopyMemory(buf + pdo, data + offset, bytes);
-        NTSTATUS st = NvtcpkSend(c, pdo + bytes);
-        if (!NT_SUCCESS(st)) return st;
+        *staged += frameBytes;
         offset += bytes;
     }
     return STATUS_SUCCESS;
@@ -1341,19 +1354,43 @@ static ULONG NvtcpkStdBuildCapsule(PNVMEOF_TCPK_CONN c, PUCHAR pdu, const UCHAR*
  * keeps its own transfer offsets because a target may interleave its PDUs.
  */
 static NTSTATUS NvtcpkStdComplete(PNVMEOF_TCPK_CONN c, NVTCPK_STD_TRANSFER* transfers,
-                                  ULONG count)
+                                  ULONG count, BOOLEAN collectGrants)
 {
-    const UCHAR* rsp = c->rspBuf;
+    const UCHAR* buffer = c->rspBuf;
     const USHORT firstCid = transfers[0].command->cid;
+    const ULONG headerBytes = NVMEOF_TCP_DATA_HDR_LEN;
     ULONG pending = count;
+    ULONG head = 0, end = 0, staged = 0;
     while (pending != 0) {
+        const UCHAR* rsp;
         NVMEOF_TCP_HDR hdr;
         ULONG offset, length, index;
         USHORT cid;
         NVTCPK_CMD* cmd;
         NVTCPK_STD_TRANSFER* transfer;
-        NTSTATUS st = NvtcpkRecv(c, 0, NVMEOF_TCP_DATA_HDR_LEN);
-        if (!NT_SUCCESS(st)) return st;
+        NTSTATUS st;
+
+        /* Combine grants already received. Flush their data before waiting
+         * for more input, since the peer may be waiting for those bytes. */
+        if (staged != 0 && (end - head < headerBytes || buffer[head] != NVMEOF_TCP_R2T)) {
+            st = NvtcpkStdFlushData(c, staged);
+            if (!NT_SUCCESS(st)) return st;
+            staged = 0;
+        }
+        if (end == head) {
+            head = end = 0;
+            if (collectGrants) {
+                st = NvtcpkRecvSome(c, 0, pending * headerBytes, 0, &end);
+                if (!NT_SUCCESS(st)) return st;
+            }
+        }
+        if (end - head < headerBytes) {
+            st = NvtcpkRecv(c, end, headerBytes - (end - head));
+            if (!NT_SUCCESS(st)) return st;
+            end = head + headerBytes;
+        }
+        rsp = buffer + head;
+        head += headerBytes;
         nvmeofTcpReadHdr(rsp, &hdr);
         if (hdr.hlen != NVMEOF_TCP_DATA_HDR_LEN ||
             (hdr.type != NVMEOF_TCP_CAPSULERESP && hdr.type != NVMEOF_TCP_R2T &&
@@ -1391,13 +1428,13 @@ static NTSTATUS NvtcpkStdComplete(PNVMEOF_TCPK_CONN c, NVTCPK_STD_TRANSFER* tran
                 !nvmeofTcpStdRange(offset, length, transfer->inSent, cmd->inBytes)) {
                 return STATUS_INVALID_NETWORK_RESPONSE;
             }
-            st = NvtcpkStdSendData(c, cid, nvmeof_rd16(rsp + 10), cmd->inData, offset, length);
+            st = NvtcpkStdStageData(c, cid, nvmeof_rd16(rsp + 10), cmd->inData, offset, length, &staged);
             if (!NT_SUCCESS(st)) return st;
             transfer->inSent += length;
             continue;
         }
 
-        if (hdr.pdo != hdr.hlen ||
+        if (collectGrants || hdr.pdo != hdr.hlen ||
             !nvmeofTcpStdRange(offset, length, cmd->dataLen, cmd->outBytes) ||
             hdr.plen != hdr.pdo + length || hdr.plen > NVMEOF_TCPK_RSP_BYTES ||
             (hdr.flags & ~(NVMEOF_TCP_DATA_LAST | NVMEOF_TCP_DATA_SUCCESS)) != 0 ||
@@ -1417,7 +1454,7 @@ static NTSTATUS NvtcpkStdComplete(PNVMEOF_TCPK_CONN c, NVTCPK_STD_TRANSFER* tran
             pending--;
         }
     }
-    return STATUS_SUCCESS;
+    return head == end && staged == 0 ? STATUS_SUCCESS : STATUS_INVALID_NETWORK_RESPONSE;
 }
 
 static NTSTATUS NvtcpkStdExchange(PNVMEOF_TCPK_CONN c, const UCHAR* sqe,
@@ -1434,7 +1471,7 @@ static NTSTATUS NvtcpkStdExchange(PNVMEOF_TCPK_CONN c, const UCHAR* sqe,
     cmd.outData = outData;
     cmd.outBytes = outBytes;
     st = NvtcpkSend(c, NvtcpkStdBuildCapsule(c, c->pduBuf, sqe, inData, capsuleBytes));
-    if (NT_SUCCESS(st)) st = NvtcpkStdComplete(c, &transfer, 1);
+    if (NT_SUCCESS(st)) st = NvtcpkStdComplete(c, &transfer, 1, FALSE);
     *nvmeStatus = transfer.nvmeStatus;
     *result = transfer.result;
     return st;
@@ -1444,9 +1481,11 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
 {
     NVTCPK_STD_TRANSFER transfers[NVMEOF_TCPK_BATCH_MAX] = {0};
     UCHAR sqe[NVMEOF_TCP_SQE_LEN];
+    ULONG inlineOffset = ((NVMEOF_TCP_CCMD_HDR_LEN + c->cpda - 1u) / c->cpda) * c->cpda;
     ULONG staged = 0;
     ULONG totalBytes = 0;
     BOOLEAN mixed = FALSE;
+    BOOLEAN expectGrant = FALSE;
     NTSTATUS st;
 
     for (ULONG i = 0; i < count; i++) {
@@ -1467,6 +1506,7 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
         cmd->status = NVMEOF_TCPK_STATUS_UNKNOWN;
         transfers[i].command = cmd;
         transfers[i].inSent = cmd->inBytes <= c->inlineLimit ? cmd->inBytes : 0;
+        if (cmd->inBytes > c->inlineLimit) expectGrant = TRUE;
         totalBytes += cmd->inBytes + cmd->outBytes;
         if (cmd->opcode != cmds[0].opcode) mixed = TRUE;
     }
@@ -1475,7 +1515,7 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
     for (ULONG i = 0; i < count; i++) {
         NVTCPK_CMD* cmd = &cmds[i];
         ULONG inlineBytes = transfers[i].inSent;
-        ULONG frameLimit = NVMEOF_TCP_CCMD_HDR_LEN + c->cpda - 1u + inlineBytes;
+        ULONG frameLimit = inlineBytes == 0 ? NVMEOF_TCP_CCMD_HDR_LEN : inlineOffset + inlineBytes;
         if (frameLimit > c->pduCapacity) {
             st = STATUS_INVALID_BUFFER_SIZE;
             goto fail;
@@ -1495,7 +1535,9 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
      * several commands without a WSK send completion between capsules. */
     st = NvtcpkSend(c, staged);
     if (!NT_SUCCESS(st)) goto fail;
-    st = NvtcpkStdComplete(c, transfers, count);
+    /* Read ahead for pure write batches awaiting R2T. These receive only
+     * 24-byte grant or completion headers, with no C2H payload in the stream. */
+    st = NvtcpkStdComplete(c, transfers, count, count > 1 && !mixed && expectGrant);
     if (NT_SUCCESS(st)) return st;
 
 fail:
@@ -1712,7 +1754,7 @@ static NTSTATUS NvtcpkOpen(WSK_REGISTRATION* reg, WSK_PROVIDER_NPI* provider,
         c->qid = qid;
         c->controllerId = qid == 0 ? 0 : *controllerId;
         c->target = *target;
-        c->inlineLimit = min(inlineLimit, NVMEOF_TCPK_DATA_PDU_MAX);
+        c->inlineLimit = min(inlineLimit, NVMEOF_TCPK_IO_MAX);
     }
     c->providerDispatch = provider->Dispatch;
     /* Kept so a reconnect can create a socket without the caller's NPI: the

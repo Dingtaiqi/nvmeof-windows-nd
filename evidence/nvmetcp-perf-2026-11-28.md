@@ -158,6 +158,12 @@ A separate build allowed small simple-tagged reads and writes in the same batch 
 
 Two concurrent fio jobs verified one prewritten 16 MiB region and randomly wrote and verified a separate 16 MiB region. Both finished with error zero. Native Linux then verified all 32 MiB in one read.
 
+### Write transport
+
+A pure-write candidate collected R2T headers already available in the receive buffer and sent their data together. It flushed the staged data before waiting for another header. The largest send was 983,400 bytes, which is fifteen 64 KiB data PDUs including their headers. The 64 KiB QD8/QD32 write cases measured 976.6/1,072.5 MiB/s against 600.2/620.6 on the unmerged 32-command build. The higher-depth 64 KiB reads were about 11% to 12% lower in that candidate run. Windows and native Linux verified the same 32 MiB at the end.
+
+A separate A/B used identical Windows driver binaries and the same backing namespace through two TCP ports. The primary port advertised 16 KiB inline data. The alternate port advertised 64 KiB. At 64 KiB QD32, Windows writes measured 548.0 and 1,103.8 MiB/s respectively. The native Linux sample on the alternate port measured 1,976.6 MiB/s, so Windows reached 55.8% in that configuration. A capture on the alternate port showed 150 visible 64 KiB inline Write capsules. Each A/B run passed the independent Linux readback. To reproduce this on a dedicated target, set the test port's `param_inline_data_size` in configfs before linking the scratch subsystem and use the same port on both initiators. [Linux nvmet configfs port parameters](https://github.com/torvalds/linux/blob/master/drivers/nvme/target/configfs.c)
+
 ### Extended data verification
 
 The repeat-verification runner completed 95 rounds in 60.49 seconds using 64 KiB blocks and QD8 on Windows. Each round wrote and checked 32 MiB of CRC32C data. Native Linux then verified the final 32 MiB independently. The runner checks the scratch disk path and number before each round and writes progress to `fio-verify-rounds.jsonl`.
