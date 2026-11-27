@@ -152,6 +152,12 @@ The selective version merges small consecutive reads and consecutive writes that
 
 On a clean Windows guest, the selective build started with `TracePipelineDepth=32` and no registry override. Adding a DWORD `nvmeofnd_pipelinedepth=8` lowered the live limit to eight. Removing that value restored 32 before the benchmark.
 
+### Small mixed read/write batches
+
+A separate build allowed small simple-tagged reads and writes in the same batch when their opposite-direction LBA ranges were disjoint. The aggregate data limit for a mixed batch was 32 KiB. It reached eight commands in a mixed batch. At the same 4 KiB, QD32, 70/30 random workload, Windows reached 89.5 MiB/s read and 38.4 MiB/s write. The aggregate increased from 68.0 to 127.9 MiB/s, or 30.8% of the native Linux sample.
+
+Two concurrent fio jobs verified one prewritten 16 MiB region and randomly wrote and verified a separate 16 MiB region. Both finished with error zero. Native Linux then verified all 32 MiB in one read.
+
 ### Extended data verification
 
 The repeat-verification runner completed 95 rounds in 60.49 seconds using 64 KiB blocks and QD8 on Windows. Each round wrote and checked 32 MiB of CRC32C data. Native Linux then verified the final 32 MiB independently. The runner checks the scratch disk path and number before each round and writes progress to `fio-verify-rounds.jsonl`.

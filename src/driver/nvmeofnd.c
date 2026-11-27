@@ -365,6 +365,7 @@ typedef struct _NVMEOFND_ENGINE {
     ULONG           Queues;       // connections/worker threads actually open (1..MAX)
     ULONG           PipeDepth;    // SRBs batched per wake (nvmeofnd_pipelinedepth, live)
     ULONG           BatchPeak;
+    ULONG           MixedBatchPeak;
     ULONG           MergePeak;
     PUCHAR          MergeBuffer;
     ULONG           InlineWriteBytes;
@@ -1111,6 +1112,30 @@ static NTSTATUS NvmeofndSubmitBatch(PNVMEOFND_ENGINE Eng, PVOID Conn, NVTCPK_CMD
     return st;
 }
 
+static BOOLEAN NvmeofndCanMix(PSCSI_REQUEST_BLOCK Srb, PSCSI_REQUEST_BLOCK* Srbs,
+                             const NVTCPK_CMD* Commands, const ULONG* Lengths,
+                             ULONG Count, ULONG Bytes)
+{
+    const NVTCPK_CMD* request = &Commands[Count];
+    const ULONGLONG first = request->cdw10;
+    const ULONGLONG end = first + (request->cdw12 & 0xffffu) + 1;
+    if (Bytes > NVMEOFND_CHUNK_MIN ||
+        (Srb->SrbFlags & SRB_FLAGS_QUEUE_ACTION_ENABLE) == 0 ||
+        Srb->QueueAction != SRB_SIMPLE_TAG_REQUEST) return FALSE;
+
+    for (ULONG i = 0; i < Count; i++) {
+        const NVTCPK_CMD* queued = &Commands[i];
+        const ULONGLONG queuedEnd = (ULONGLONG)queued->cdw10 + (queued->cdw12 & 0xffffu) + 1;
+        if (Lengths[i] > NVMEOFND_CHUNK_MIN ||
+            (Srbs[i]->SrbFlags & SRB_FLAGS_QUEUE_ACTION_ENABLE) == 0 ||
+            Srbs[i]->QueueAction != SRB_SIMPLE_TAG_REQUEST ||
+            (request->opcode != queued->opcode && first < queuedEnd && queued->cdw10 < end)) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
 // One worker per connection.  With nvmeofnd_pipelinedepth = 1 it takes one slot per
 // wake and runs it; above that it takes up to that many ready READ/WRITE SRBs and
 // hands them to NvtcpkBatch, so one connection keeps several commands in flight.
@@ -1145,6 +1170,7 @@ static VOID NvmeofndWorker(PVOID Context)
             UCHAR batchOp = 0;
             ULONG batchBytes = 0;
             BOOLEAN standard = eng->Standard;
+            BOOLEAN mixed = FALSE;
             NVMEOFND_SLOT deferred = {0};
             NTSTATUS st;
 
@@ -1153,6 +1179,7 @@ static VOID NvmeofndWorker(PVOID Context)
                 NVMEOFND_SLOT sl = { NULL, NULL };
                 BOOLEAN got = FALSE;
                 BOOLEAN isRead = FALSE;
+                BOOLEAN prepared, mixedBatch;
                 ULONG bytes = 0;
 
                 KeAcquireSpinLock(&eng->Lock, &irql);
@@ -1166,11 +1193,13 @@ static VOID NvmeofndWorker(PVOID Context)
                 if (!got) {
                     break;
                 }
-                // Group one direction so neither peer has to drain a large
-                // receive stream before it can finish sending its workload.
-                if (!NvmeofndPrepareRw(eng, sl.Ext, sl.Srb, &cmds[n], &bytes, &isRead) ||
-                    (n != 0 && (cmds[n].opcode != batchOp ||
-                                batchBytes + bytes > NVMEOFND_CHUNK_MAX))) {
+                prepared = NvmeofndPrepareRw(eng, sl.Ext, sl.Srb, &cmds[n], &bytes, &isRead);
+                mixedBatch = mixed || (prepared && n != 0 && cmds[n].opcode != batchOp);
+                // Small simple-tagged requests can share a window across directions.
+                // Keep opposite directions on non-overlapping ranges in that window.
+                if (!prepared || batchBytes + bytes > NVMEOFND_CHUNK_MAX ||
+                    (mixedBatch && (!standard || batchBytes + bytes > NVMEOF_TCPK_MIXED_BYTES ||
+                        !NvmeofndCanMix(sl.Srb, srbs, cmds, lens, n, bytes)))) {
                     if (n != 0 && standard) {
                         // Complete the collected requests before a flush or
                         // another command crosses this batch boundary.
@@ -1183,6 +1212,7 @@ static VOID NvmeofndWorker(PVOID Context)
                 if (n == 0) {
                     batchOp = cmds[n].opcode;
                 }
+                mixed = mixedBatch;
                 batchBytes += bytes;
                 srbs[n] = sl.Srb;
                 exts[n] = sl.Ext;
@@ -1194,8 +1224,12 @@ static VOID NvmeofndWorker(PVOID Context)
                 eng->BatchPeak = n;
                 NvmeofndTrace(L"TraceBatchPeak", n);
             }
+            if (mixed && n > eng->MixedBatchPeak) {
+                eng->MixedBatchPeak = n;
+                NvmeofndTrace(L"TraceMixedBatchPeak", n);
+            }
             st = STATUS_SUCCESS;
-            if (standard && n > 1 && eng->MergeBuffer != NULL) {
+            if (standard && !mixed && n > 1 && eng->MergeBuffer != NULL) {
                 st = NvmeofndSubmitBatch(eng, conn, cmds, lens, n);
             } else if (n != 0) {
                 st = NvtcpkBatch(conn, cmds, n);

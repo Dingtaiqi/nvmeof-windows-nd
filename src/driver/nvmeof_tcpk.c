@@ -1445,12 +1445,13 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
     NVTCPK_STD_TRANSFER transfers[NVMEOF_TCPK_BATCH_MAX] = {0};
     UCHAR sqe[NVMEOF_TCP_SQE_LEN];
     ULONG staged = 0;
+    ULONG totalBytes = 0;
+    BOOLEAN mixed = FALSE;
     NTSTATUS st;
 
     for (ULONG i = 0; i < count; i++) {
         NVTCPK_CMD* cmd = &cmds[i];
-        if (cmd->opcode != cmds[0].opcode || cmd->inBytes > NVMEOF_TCPK_IO_MAX ||
-            cmd->outBytes > NVMEOF_TCPK_IO_MAX) {
+        if (cmd->inBytes > NVMEOF_TCPK_IO_MAX || cmd->outBytes > NVMEOF_TCPK_IO_MAX) {
             return STATUS_INVALID_PARAMETER;
         }
         if (cmd->opcode == NVMEOF_TCPK_OPC_WRITE) {
@@ -1466,7 +1467,10 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
         cmd->status = NVMEOF_TCPK_STATUS_UNKNOWN;
         transfers[i].command = cmd;
         transfers[i].inSent = cmd->inBytes <= c->inlineLimit ? cmd->inBytes : 0;
+        totalBytes += cmd->inBytes + cmd->outBytes;
+        if (cmd->opcode != cmds[0].opcode) mixed = TRUE;
     }
+    if (mixed && totalBytes > NVMEOF_TCPK_MIXED_BYTES) return STATUS_INVALID_PARAMETER;
 
     for (ULONG i = 0; i < count; i++) {
         NVTCPK_CMD* cmd = &cmds[i];

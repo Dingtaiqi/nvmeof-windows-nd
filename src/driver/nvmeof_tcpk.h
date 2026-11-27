@@ -106,12 +106,13 @@ NTSTATUS NvtcpCommand(_In_ PVOID conn, _In_ UINT8 opcode, _In_ UINT32 nsid,
 NTSTATUS NvtcpIdentify(_In_ PVOID conn, _In_ UINT8 cns, _In_ UINT32 nsid,
                        _Out_writes_bytes_(4096) PVOID out4096);
 
-/* Batch submission. Standard I/O queues accept reads or writes of one direction
- * and match responses by CID. A completed entry remains marked done if a later
- * entry fails. A standard queue can reconnect before sending a new batch.
+/* Batch submission. Standard I/O queues match responses by CID and cap mixed
+ * reads and writes to a small aggregate transfer. A completed entry stays done
+ * if a later entry fails. A standard queue can reconnect before a new batch.
  */
 #define NVMEOF_TCPK_LEGACY_BATCH_MAX 8u
 #define NVMEOF_TCPK_BATCH_MAX       32u
+#define NVMEOF_TCPK_MIXED_BYTES     32768u
 
 typedef struct _NVTCPK_CMD {
     UINT8   opcode;
