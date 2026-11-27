@@ -81,6 +81,8 @@ An ordinary reboot of this test guest left the miniport's root HDC device in Cod
 
 A diagnostic build with `STOR_FEATURE_VIRTUAL_MINIPORT` and the documented virtual `HwFindAdapter` signature still reproduced Code 10. In a separate reboot, a `Tcpip` dependency still left the device failed. A delayed lab task checked for this exact failed device, a stopped driver and a reachable target, then enabled it after disabling the failed instance. The device returned to problem code zero and completed 6,321 scratch-disk reads in a two-second DiskSpd sample. The delayed recovery remains a lab workaround. [Microsoft virtual miniport initialization documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/initialization-of-storage-virtual-miniport-drivers)
 
+The 32-command candidate reproduced Code 10 on reboot, with the service stopped at exit code 1077 and no fresh driver trace values in the registry. With the target reachable, a disable and enable of the failed instance restored the disk. A subsequent fio run verified all 32 MiB. The two custom ETW captures contained trace metadata only. Code 10 remains an open startup issue.
+
 ## VirtIO comparison at normal priority
 
 The VirtIO path uses a separate internal bridge with one vNIC queue, MTU 1500, and the same two-vCPU target and namespace. Both clients ran fio 3.41 with one job, direct I/O, a two-second warmup and a 15-second measurement per case. The Windows launcher recorded `Normal`. The Windows driver started with an effective 1 MiB command limit, reported one transport command at a time, and used no `nvmeofnd_chunkkb` override. Both of its NVMe/TCP sockets used the VirtIO interface.
