@@ -1,0 +1,25 @@
+qa-verify-0103.txt
+Device node created. Install is complete when drivers are installed...
+Updating drivers for root\nvmeofndkqa from C:\nvmetcp-lab\qa-hw-0103\nvmeofndkqa.inf.
+Drivers installed successfully.
+signed fixture=48BFF7E57B1419DA75ED7E9A1467BF6445A72C6619B236B8F60C7B3D32959855
+FUA + Flush + 128 KiB readback SHA256=2438673A7D1AD982208176AE8A915A372B57D715B6F5BC1B2CF57CB15640AC2D
+Malformed CQE returned CHECK CONDITION. Controller reopens=1. Recovered SHA256=2438673A7D1AD982208176AE8A915A372B57D715B6F5BC1B2CF57CB15640AC2D
+GPT / NTFS / file Flush(true) SHA256=2438673A7D1AD982208176AE8A915A372B57D715B6F5BC1B2CF57CB15640AC2D
+ROOT\SCSIADAPTER\0000                                       : Removed
+1 device(s) were removed.
+
+cross-0103/guest.txt
+Device node created. Install is complete when drivers are installed...
+Updating drivers for root\nvmeofndkqa from C:\nvmetcp-lab\qa-hw-0103\nvmeofndkqa.inf.
+Drivers installed successfully.
+Independent Windows fixture, size=83886080, ID=NVMeoFND99674CEC0AD386B296004DB5111925D9 NTFS T file hash=0669C1117292BD88F6D41E3F88880BBCE193E871B79DAD85F149E349E60EDE82
+
+cross-0103/guest-reopen.txt
+TraceControllerReopens      : 1
+TraceControllerReopenStatus : 0
+TraceControllerReopens      : 1
+TraceControllerReopenStatus : 0
+PASS after target restart: same disk NVMeoFND99674CEC0AD386B296004DB5111925D9; T:\native-peer.bin SHA256 0669C1117292BD88F6D41E3F88880BBCE193E871B79DAD85F149E349E60EDE82; reopens=1
+
+Target independently extracted native-peer.bin from the GPT basic-data partition at offset 65536. NTFS file length 131072, SHA256 0669c1117292bd88f6d41e3f88880bbce193e871b79dad85f149e349e60ede82.

@@ -275,12 +275,13 @@ static NTSTATUS QaConnect(NDK_CONNECTOR* con, NDK_QP* qp, const PSOCKADDR src, U
 }
 static NTSTATUS QaConnData(NDK_CONNECTOR* con, ULONG* ir, ULONG* ord, PVOID pd, ULONG* size)
 {
-    UNREFERENCED_PARAMETER(con);
-    if (*size < 32) return STATUS_BUFFER_TOO_SMALL;
-    *ir = *ord = 1;
-    *size = 32;
-    RtlCopyMemory(pd, &((QA_CONNECTOR*)con)->reply, sizeof(nvmeof_rdma_accept_pd));
-    return STATUS_SUCCESS;
+    ULONG capacity = *size;
+    *size = sizeof(nvmeof_rdma_accept_pd);
+    if (ir) *ir = 1;
+    if (ord) *ord = 1;
+    if (!pd) return capacity ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+    RtlCopyMemory(pd, &((QA_CONNECTOR*)con)->reply, min(capacity, *size));
+    return capacity < *size ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
 }
 static NTSTATUS QaConnected(NDK_CONNECTOR* c, NDK_FN_DISCONNECT_EVENT_CALLBACK dc, PVOID dctx,
                             NDK_FN_REQUEST_COMPLETION cb, PVOID ctx)

@@ -1,0 +1,21 @@
+Selected lines from the workstation test logs. Scratch directory abbreviated.
+
+=== results.txt
+Scratch created 80 MiB marker F50AE8ED76F438B3060771B13204E37FEA7AF0847BE041EC25BD629709EF6B0F at 1 MiB
+=== native-hw-v2.log
+  [conn] requested RDMA Read limits: inbound=1 outbound=1
+  [conn] accepted; advertised crqsize=32
+  [admin] fabrics Connect qid=0 sqsize=15 kato=120000
+  [conn] requested RDMA Read limits: inbound=1 outbound=1
+  [io]    q1 fabrics Connect (fctype=0x01 qid=1)
+  [io]    q1 FLUSH -> 163840 blocks backed by <scratch-dir>\native-scratch.img
+  [io]    q1 FLUSH -> 163840 blocks backed by <scratch-dir>\native-scratch.img
+=== cmfix.log
+  [conn] requested RDMA Read limits: inbound=1 outbound=1
+admin Accept failed: 0xC0000236
+
+Read-only backing-image verification after workstation restart
+Image bytes=83886080
+offset=1048576 bytes=65536 SHA256=F50AE8ED76F438B3060771B13204E37FEA7AF0847BE041EC25BD629709EF6B0F
+offset=2097152 bytes=131072 SHA256=0669C1117292BD88F6D41E3F88880BBCE193E871B79DAD85F149E349E60EDE82
+LBA1 zero bytes=512/512

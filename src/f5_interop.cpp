@@ -3883,6 +3883,20 @@ static bool targetIoComplete(Queue& q, Device& d, F5State& st, int qi, int slot,
     return sent;
 }
 
+static HRESULT acceptTargetQueue(Queue& queue, const nvmeof_rdma_accept_pd& reply) {
+    ULONG inbound = 0, outbound = 0;
+    HRESULT hr = queue.conn->GetReadLimits(&inbound, &outbound);
+    if (FAILED(hr)) {
+        printf("  [conn] GetReadLimits before Accept failed: 0x%08X\n", (unsigned)hr);
+        return hr;
+    }
+    printf("  [conn] requested RDMA Read limits: inbound=%lu outbound=%lu\n", inbound, outbound);
+    hr = queue.conn->Accept(queue.qp, (inbound < kReadLimit) ? inbound : kReadLimit,
+                            (outbound < kReadLimit) ? outbound : kReadLimit,
+                            &reply, sizeof(reply), &queue.ov);
+    return hr == ND_PENDING ? queue.waitOverlapped(queue.conn, kWaitMs) : hr;
+}
+
 static int runTarget(const char* ip, uint16_t port, int maxControllers) {
     printf("=== F5 TARGET on %s:%u (waiting for a foreign host: nvme-cli, or F5 -initiator)\n",
            ip, port);
@@ -4083,10 +4097,9 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
             printf("  [conn] %zu admin capsule receives armed\n", kCapSlots);
             nvmeof_rdma_accept_pd acc = {};
             acc.recfmt = 0; acc.crqsize = kSqDepth;
-            hr = admin.conn->Accept(admin.qp, kReadLimit, kReadLimit, &acc, sizeof(acc), &admin.ov);
-            if (hr == ND_PENDING) hr = admin.waitOverlapped(admin.conn, kWaitMs);
+            hr = acceptTargetQueue(admin, acc);
             if (!ndOk(hr)) {
-                printf("admin Accept failed\n");
+                printf("admin Accept failed: 0x%08X\n", (unsigned)hr);
                 admin.destroy();
                 for (uint16_t i = 0; i < kMaxIoQueues; i++) io[i].destroy();
                 return 1;
@@ -4189,8 +4202,7 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
                 // crqsize) for every queue it creates, not just the admin queue.
                 nvmeof_rdma_accept_pd ioAcc = {};
                 ioAcc.recfmt = 0; ioAcc.crqsize = kSqDepth;
-                h2 = nq.conn->Accept(nq.qp, kReadLimit, kReadLimit, &ioAcc, sizeof(ioAcc), &nq.ov);
-                if (h2 == ND_PENDING) h2 = nq.waitOverlapped(nq.conn, kWaitMs);
+                h2 = acceptTargetQueue(nq, ioAcc);
             }
             if (ndOk(h2)) {
                 ioConnected[qi] = true;

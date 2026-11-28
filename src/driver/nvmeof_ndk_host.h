@@ -230,7 +230,7 @@ static NTSTATUS RdHostCm(RDHOST_QUEUE* q, const NVTCPK_TARGET* target, USHORT cn
     SOCKADDR_IN local = {0}, remote = {0};
     nvmeof_rdma_request_pd pd;
     NTSTATUS st;
-    ULONG inLimit = 0, outLimit = 0, size = sizeof(q->peerData);
+    ULONG inLimit = 0, outLimit = 0, required = 0, size;
     local.sin_family = remote.sin_family = AF_INET;
     local.sin_addr.S_un.S_addr = target->localIPv4;
     remote.sin_addr.S_un.S_addr = target->ipv4NetworkOrder;
@@ -241,10 +241,23 @@ static NTSTATUS RdHostCm(RDHOST_QUEUE* q, const NVTCPK_TARGET* target, USHORT cn
             1, 1, &pd, sizeof(pd), RdHostCompleted, &q->request);
     st = RdHostFinish(q, st, NULL, TRUE);
     if (!NT_SUCCESS(st)) return st;
+    // NDK reports the provider's required capacity, independent of the NVMe
+    // private-data format. Query that capacity before retrieving the reply.
+    st = q->connector->Dispatch->NdkGetConnectionData(q->connector, NULL, NULL, NULL, &required);
+    NvmeofndTrace(L"TraceNdkReplyRequired", required);
+    if (!NT_SUCCESS(st)) return st;
+    if (required < sizeof(nvmeof_rdma_accept_pd) || required > sizeof(q->peerData))
+        return STATUS_INVALID_NETWORK_RESPONSE;
+    size = required;
     st = q->connector->Dispatch->NdkGetConnectionData(q->connector, &inLimit, &outLimit,
             q->peerData, &size);
+    NvmeofndTrace(L"TraceNdkReplySize", size);
+    NvmeofndTrace(L"TraceNdkReplyStatus", (ULONG)st);
     if (!NT_SUCCESS(st)) return st;
-    if (size > sizeof(q->peerData)) return STATUS_INVALID_NETWORK_RESPONSE;
+    NvmeofndTrace(L"TraceNdkReplyFormat", nvmeof_rd16(q->peerData));
+    NvmeofndTrace(L"TraceNdkReplyDepth", nvmeof_rd16(q->peerData + 2));
+    NvmeofndTrace(L"TraceNdkInboundReads", inLimit);
+    if (size > required) return STATUS_INVALID_NETWORK_RESPONSE;
     *depth = ProbeAdminDepth(q->peerData, size, *depth);
     if (!*depth || !inLimit) return STATUS_INVALID_NETWORK_RESPONSE;
     st = q->connector->Dispatch->NdkCompleteConnect(q->connector, RdHostDisconnected, q,

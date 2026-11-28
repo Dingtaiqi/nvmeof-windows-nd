@@ -16,6 +16,11 @@ if ($disk.Count -ne 1 -or $disk[0].Size -ne 48MB -or $disk[0].PartitionStyle -ne
 if (Get-PSDrive -Name $DriveLetter -ErrorAction SilentlyContinue) { throw 'Drive letter already in use.' }
 $disk = $disk[0]
 $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\nvmeofndkqa\Parameters'
+$cm = Get-ItemProperty $k
+if ($cm.TraceNdkReplyRequired -ne 32 -or $cm.TraceNdkReplySize -ne 32 -or
+    $cm.TraceNdkReplyFormat -ne 0 -or $cm.TraceNdkReplyDepth -ne 8) {
+    throw 'Unexpected simulated connection reply size or queue depth.'
+}
 function Get-Hash([byte[]]$data) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { [BitConverter]::ToString($sha.ComputeHash($data)).Replace('-','') } finally { $sha.Dispose() }
