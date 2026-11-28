@@ -2,13 +2,14 @@
 
 **中文** | [English](README.md)
 
-本项目提供 Windows 的 NVMe/TCP StorPort 发起端，以及基于 NetworkDirect 的用户态 NVMe/RDMA 发起端和目标端。原生内核 RDMA 路径仍处于实验阶段。
+本项目提供 Windows 的 NVMe/TCP StorPort 发起端，以及基于 NetworkDirect 的用户态 NVMe/RDMA 发起端和目标端。实验版原生 NVMe/RDMA 驱动通过 Windows NDKPI 将指定命名空间接入 StorPort。
 
 ## 传输与磁盘支持
 
 | Windows 访问路径 | 已验证的能力 |
 |---|---|
 | NVMe/TCP · 原生 StorPort 微型端口（`nvmeofnd2.sys`） | Windows Server 2025 映射了 Linux 导出的 2 TiB + 32 MiB 命名空间，重启后自动恢复 NTFS 盘符。Windows 和 Linux 分别读取了位于 2 TiB 以上分区的同一文件，校验一致。测试还覆盖目标延迟上线和 6 次适配器停用、启用。[内核验证记录](evidence/windows-kernel-parity-2026-11-29.md) |
+| NVMe/RDMA · 原生 StorPort 微型端口（`nvmeofrdma.sys`） | Windows 内核使用测试 NDK 提供程序挂载了 48 MiB 磁盘，并从完成标识错误中恢复。共用的主机协议代码通过 Soft-RoCE 与 Linux nvmet-rdma 实际读写。Windows 物理网卡直挂 Linux 的整链路待验。[构建、实测与真机步骤](evidence/native-rdma-storport-2026-11-29.md) |
 | NVMe/RDMA · 用户态 NetworkDirect（F5） | 有与 Linux 对端双向互操作的硬件测试记录。通过 iSCSI 桥，Windows 自带的 iSCSI 发起端曾将一块 1 TB Linux SSD 以只读方式挂载。[互操作手册](INTEROP_F5.md) · [实盘记录](EVIDENCE-1TB.md) |
 | NVMe/RDMA · StorPort 模拟驱动（`nvmeofrdsim.sys`） | Windows Server 2025 客机挂载了 48 MiB 内存盘，验证了 NTFS 读写、Flush、FUA、部分完成和模拟故障恢复。目标端位于客机内核内存中。原生 StorPort 经 RDMA 网卡访问远端 Linux 命名空间仍待验证。[测试步骤与结果](evidence/rdma-storport-sim.md) |
 

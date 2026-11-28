@@ -1,0 +1,29 @@
+0      sha256     None
+Successfully verified: C:/nvmetcp-lab/nvmeofrdma-0102/nvmeofrdma.sys
+Device node created. Install is complete when drivers are installed...
+Updating drivers for root\nvmeofrdma from C:\nvmetcp-lab\nvmeofrdma-0102\nvmeofrdma.inf.
+Drivers installed successfully.
+installed nvmeofrdma SHA256=F784FDCCF2833BB7A8EEEE185136F0FDB934F9B9DC69002C76BCB33064F72DC6
+cycle=1 PnP=OK disks=1 NDK admin=0xC0010011
+cycle=2 PnP=OK disks=1 NDK admin=0xC0010011
+cycle=3 PnP=OK disks=1 NDK admin=0xC0010011
+ROOT\SCSIADAPTER\0000                                       : Removed
+1 device(s) were removed.
+0      sha256     None
+Successfully verified: C:/nvmetcp-lab/nvmeofndkqa-0102/nvmeofndkqa.sys
+Device node created. Install is complete when drivers are installed...
+Updating drivers for root\nvmeofndkqa from C:\nvmetcp-lab\nvmeofndkqa-0102\nvmeofndkqa.inf.
+Drivers installed successfully.
+installed nvmeofndkqa SHA256=2C40CE821CCC46E8EFD85CE4B7F174A0CA229F22B14E2D67693AF9E07E11393F
+NSID=8 absent; disks=1 Identify=0xC0000185
+NSID=7 bytes=50331648 id=NVMeoFND4E444B2D666978747572652D55554944
+FUA + Flush + 128 KiB readback SHA256=2438673A7D1AD982208176AE8A915A372B57D715B6F5BC1B2CF57CB15640AC2D
+Malformed CQE returned CHECK CONDITION. Controller reopens=1. Recovered SHA256=2438673A7D1AD982208176AE8A915A372B57D715B6F5BC1B2CF57CB15640AC2D
+GPT / NTFS / file Flush(true) SHA256=2438673A7D1AD982208176AE8A915A372B57D715B6F5BC1B2CF57CB15640AC2D
+ROOT\SCSIADAPTER\0000                                       : Removed
+1 device(s) were removed.
+
+Verifier Flags: 0x0000000b
+    MODULE: nvmeofndkqa.sys (load: 3 / unload: 3)
+    MODULE: nvmeofrdma.sys (load: 5 / unload: 5)
+OS=Microsoft Windows Server 2025 Standard Evaluation build=26100 disks=1 bugchecksThisBoot=0

@@ -52,6 +52,9 @@
 
 typedef struct _NVTCPK_TARGET {
     ULONG  ipv4NetworkOrder;
+#ifdef NVMEOFND_RDMA_NATIVE
+    ULONG  ifIndex, localIPv4, nsid;
+#endif
     USHORT port;
     UCHAR  hostId[16];
     CHAR   subsystemNqn[NVMEOF_TCPK_NQN_BYTES];

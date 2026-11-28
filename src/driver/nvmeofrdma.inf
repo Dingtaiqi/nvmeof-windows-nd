@@ -1,0 +1,59 @@
+; SPDX-License-Identifier: Apache-2.0
+; Native NDKPI NVMe/RDMA initiator miniport.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = SCSIAdapter
+ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+CatalogFile = nvmeofrdma.cat
+DriverVer   = 11/29/2026,0.1.0.2
+PnpLockdown = 1
+
+[Manufacturer]
+%ProviderName% = Nvmeofrdma, NTamd64
+
+[Nvmeofrdma.NTamd64]
+%DeviceDesc% = Nvmeofrdma_Inst, root\nvmeofrdma
+
+[Nvmeofrdma_Inst]
+CopyFiles = Nvmeofrdma_CopyFiles
+
+; VirtualDevice belongs in the device HARDWARE key, which is what the .HW section's
+; HKR refers to.  Written to the software key instead, the device installs and binds
+; but fails to start with problem 10 (CM_PROB_FAILED_START), because StorPort looks
+; there to decide this is a virtual adapter with no hardware behind it.
+[Nvmeofrdma_Inst.HW]
+AddReg = Nvmeofrdma_HW_AddReg
+
+[Nvmeofrdma_HW_AddReg]
+HKR,, "VirtualDevice", 0x00010001, 1
+
+[Nvmeofrdma_Inst.Services]
+AddService = nvmeofrdma, 0x00000002, Nvmeofrdma_Service
+
+[Nvmeofrdma_Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\nvmeofrdma.sys
+LoadOrderGroup = SCSI Miniport
+
+[Nvmeofrdma_CopyFiles]
+nvmeofrdma.sys
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+nvmeofrdma.sys = 1,,
+
+[Strings]
+ProviderName = "Dingtaiqi"
+DeviceDesc   = "NVMe/RDMA native NDK StorPort adapter"
+ServiceDesc  = "NVMe/RDMA StorPort test miniport"
+DiskName     = "NVMe/RDMA native initiator"

@@ -93,6 +93,14 @@ jobs:
           $env:ND_D2_OUT = Join-Path $env:RUNNER_TEMP 'rdma-sim-build'
           & .\src\driver\build_d2.cmd --rdma-sim --unsigned --optimized
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:ND_D2_OUT = Join-Path $env:RUNNER_TEMP 'rdma-native-build'
+          & .\src\driver\build_d2.cmd --rdma-native --unsigned --optimized
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rdma = New-Item -Path (Join-Path $env:RUNNER_TEMP 'rdma-native-unsigned') -ItemType Directory
+          Copy-Item -LiteralPath (Join-Path $env:ND_D2_OUT 'nvmeofrdma.sys'), '.\src\driver\nvmeofrdma.inf' -Destination $rdma.FullName
+          $env:ND_D2_OUT = Join-Path $env:RUNNER_TEMP 'ndk-fixture-build'
+          & .\src\driver\build_d2.cmd --ndk-provider-test --unsigned --optimized
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:ND_K_OUT = Join-Path $env:RUNNER_TEMP 'ndk-probe-build'
           & .\src\driver\build_k.cmd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -102,6 +110,14 @@ jobs:
         with:
           name: nvmetcp-x64-unsigned-${{ github.sha }}
           path: ${{ runner.temp }}/nvmetcp-unsigned
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload the unsigned native RDMA miniport
+        uses: actions/upload-artifact@v7
+        with:
+          name: nvmerdma-x64-unsigned-${{ github.sha }}
+          path: ${{ runner.temp }}/rdma-native-unsigned
           if-no-files-found: error
           retention-days: 7
 
