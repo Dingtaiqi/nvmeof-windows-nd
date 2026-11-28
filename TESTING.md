@@ -11,6 +11,7 @@
 | Windows StorPort → Windows F5 on a second machine, software transport | The guest mounted NTFS above 2 TiB, rejected a different same-size image on reconnect, and recovered the original drive letter and file hash when the correct image returned. The two machines exchanged data through the project's software test transport. | [Two-host test](evidence/windows-to-windows-rdma-2026-11-29.md) |
 | Shared RDMA host code → Linux `nvmet-rdma`, Soft-RoCE | The Linux verbs harness exercised the protocol code used by the Windows driver. Identify, a keyed 64 KiB FUA write, Flush, readback and Keep Alive passed. | [Harness and Linux transcript](evidence/native-rdma-storport-2026-11-29.md) |
 | Windows user-mode F5 ↔ Linux RDMA | F5 connected to a Linux target. A Linux initiator also connected to the Windows F5 target. With the F5 iSCSI bridge, Windows mounted a Linux 1 TB SSD read-only as `E:`. | [Interoperability guide](INTEROP_F5.en.md) · [1 TB disk evidence](EVIDENCE-1TB.md) |
+| Windows user-mode F5 → Rust-backed Windows F5, physical two-port loop | Three 128 MiB write/read rounds passed over the ConnectX-3 Pro cable loop. The backing file and initiator readback matched, and RDMA receive and transmit counters increased on both ports. | [C++ and Rust comparison](#physical-rdma-acceptance--物理-rdma-验收) |
 | Legacy Windows TCP loopback upgrade | After upgrading to 1.0.3.1, two root adapter instances exposed one NTFS volume. The original `Z:` drive and file hash returned after the disk was taken offline, the local target stopped, and the workstation restarted. A separate VM shutdown with the volume and local target online did not complete within the observation window. | [Workstation and VM upgrade records](evidence/windows-tcp-upgrade-2026-11-29.md) |
 
 The physical loop negotiated 40 Gb/s. Native Windows RDMA disk mapping to a separate physical Linux host, throughput and latency relative to Linux, and recovery after cable loss remain unverified. The native RDMA driver issues one command at a time on one I/O queue. [Implementation limits](evidence/native-rdma-storport-2026-11-29.md#implementation-and-limits)
@@ -24,6 +25,7 @@ The physical loop negotiated 40 Gb/s. Native Windows RDMA disk mapping to a sepa
 | Windows → 另一台 Windows，软件测试传输 | 客机挂载了位于 2 TiB 以上的 NTFS 分区。断线后换上相同容量的另一份镜像，驱动拒绝连接。换回原镜像，盘符和文件校验值均恢复。[双机测试](evidence/windows-to-windows-rdma-2026-11-29.md) |
 | 共用的 RDMA 主机协议代码 → Linux Soft-RoCE | Linux 测试程序通过 verbs 驱动共用的协议代码，完成 Identify、64 KiB FUA 写入、Flush、读回及 Keep Alive。[Linux 测试记录](evidence/native-rdma-storport-2026-11-29.md) |
 | Windows 用户态 F5 ↔ Linux RDMA | Windows 和 Linux 分别充当发起端，两种方向都完成互操作。1 TB SSD 实验使用 F5 iSCSI 桥，在 Windows 上以只读方式挂载为 `E:`。[互操作指南](INTEROP_F5.md) · [1 TB 实盘记录](EVIDENCE-1TB.md) |
+| Windows 用户态 F5 → 接入 Rust 的 Windows F5，物理回环 | 在 ConnectX-3 Pro 线缆回环上完成三轮 128 MiB 写入和读回。镜像和读回文件的 SHA-256 一致，两个端口的 RDMA 收发计数均增长。[C++ 与 Rust 对照](#physical-rdma-acceptance--物理-rdma-验收) |
 | 旧版 Windows NVMe/TCP 回环盘升级 | 升级到 1.0.3.1 后，两个根设备实例只暴露一个 NTFS 卷。实机将盘脱机、停止本地目标后正常重启，原 `Z:` 盘和文件校验值均恢复。另一次虚拟机测试在卷和目标在线时关机，未在观察时间内完成。[升级记录](evidence/windows-tcp-upgrade-2026-11-29.md) |
 
 上述物理回环的 40 Gb/s 是网口协商速率。Windows 原生 RDMA 驱动跨物理主机映射 Linux 磁盘、与 Linux 的吞吐和延迟对比、拔线后的恢复仍待实测。当前原生 RDMA 驱动在一条 I/O 队列上逐条执行命令。[实现范围](evidence/native-rdma-storport-2026-11-29.md#implementation-and-limits)
@@ -66,7 +68,7 @@ python tests/ndk/test_rust_peer.py $rustPeer --compare src/f5_interop.exe
 python tests/ndk/test_windows_peer.py src/f5_interop_rust_file.exe
 ```
 
-The 2 MiB and 64 MiB software regressions passed against both Rust-backed targets. Additional testing verified read/write above 2 TiB, FUA readback from the backing file, adjacent sectors, disk identity across restart and rejection of stale queue connections in the standalone Rust target. The optional F5 build linked NetworkDirect 2.0.1. The available Windows host reached the adapter-open call with no usable adapter at its loopback address. Physical RDMA data transfer with the Rust backend is pending. 两种 Rust 后端都通过了软件回环和大容量测试。真实网卡上的传输和性能仍待实测。
+The 2 MiB and 64 MiB software regressions passed against both Rust-backed targets. Additional testing verified read/write above 2 TiB, FUA readback from the backing file, adjacent sectors, disk identity across restart and rejection of stale queue connections in the standalone Rust target. The optional F5 build linked NetworkDirect 2.0.1 and passed the [physical adapter test](#physical-rdma-acceptance--物理-rdma-验收). 两种 Rust 后端都通过了软件回环测试，可选 F5 构建也通过了物理网卡测试。
 
 ### Windows StorPort guest verification / Windows 内核测试
 
@@ -92,6 +94,29 @@ The original C++ F5, the Rust-backed F5 and the standalone Rust peer passed the 
 
 ### Physical RDMA acceptance / 物理 RDMA 验收
 
-Hardware acceptance for the Rust backend starts with a disposable namespace on the ConnectX-3 Pro cable loop. Verify NTFS read/write, FUA/Flush, unchanged disk identity after a target restart, and compare throughput and p99 latency with the C++ backend on the same topology. After that, the next C++ components to port are the NetworkDirect target queue adapter, the user-mode initiator and the iSCSI bridge. Use the current C++ executables and regression suites as references for each port.
+On 2026-11-29, a Windows workstation tested the C++ F5 target and the F5 target linked with the Rust file backend at revision `1b7736b`. Its two cabled ConnectX-3 Pro ports negotiated 40 Gb/s. The targets used the same NetworkDirect SDK 2.0.1 and the same user-mode F5 initiator. Each round wrote and read a fresh 128 MiB file-backed namespace using 64 KiB sequential I/O, one I/O queue and one outstanding command. The image size exceeds F5's 48 MiB in-memory cache threshold and exercises each backend's streamed file I/O. Throughput includes initiator file I/O and the final flush of the target namespace on writes or of the local dump file on reads. The initiator timed each of the 2,048 read or write commands from submission to completion, then calculated the nearest-rank p50 and p99 for that operation.
 
-下一轮在 ConnectX-3 Pro 线缆回环上用临时镜像验证 NTFS 读写、FUA、Flush 和目标进程重启后的磁盘标识，并在同样的配置下对比 C++ 后端的吞吐和 p99 延迟。后续依次迁移目标端的 NetworkDirect 队列适配、用户态发起端和 iSCSI 桥，每一步用现有 C++ 版本做回归对照。
+2026-11-29 在同一台 Windows 工作站上，用 ConnectX-3 Pro 双端口线缆回环对比原 C++ F5 和接入 Rust 文件后端的 F5。两边使用同一个用户态发起端，每轮用全新的 128 MiB 文件盘，超过 48 MiB 的内存缓存阈值，实际执行两个后端的流式文件 I/O。测试按 64 KiB 顺序读写，单队列、队列深度 1。吞吐计入发起端文件 I/O 和最后一次刷盘，写入刷目标镜像，读取刷本地读回文件。每次读写命令从提交到完成单独计时。
+
+| Round / 轮次 | File backend / 文件后端 | Write / 写 (MiB/s) | Read / 读 (MiB/s) | Write p50 / p99 (µs) | Read p50 / p99 (µs) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | C++ | 136.659 | 172.457 | 77 / 169 | 68 / 185 |
+| 2 | Rust | 146.922 | 177.641 | 81 / 197 | 65 / 171 |
+| 3 | Rust | 127.239 | 78.266 | 79 / 178 | 69 / 201 |
+| 4 | C++ | 171.447 | 165.670 | 78 / 167 | 70 / 199 |
+| 5 | C++ | 164.817 | 174.160 | 82 / 220 | 65 / 161 |
+| 6 | Rust | 147.886 | 176.000 | 83 / 211 | 68 / 176 |
+| Median / 中位数 | C++ | 164.817 | 172.457 | 78 / 169 | 68 / 185 |
+| Median / 中位数 | Rust | 146.922 | 176.000 | 81 / 197 | 68 / 176 |
+
+The backing image after Flush and the initiator readback matched the seed SHA-256 `F6A7532D980DE96FEE30D3882A5316FFF51B7880961100D99F3C5ECD4C7C5837` in every round. Both ports recorded increased RDMA receive and transmit octets for every operation. The Rust median write throughput was 10.9% lower. One Rust read round reached only 78.266 MiB/s, and the cause remains unverified. 写完 Flush 后独立校验镜像，再校验发起端读回文件，六轮校验均一致。每次测试两个物理端口的 RDMA 收发计数均增长。Rust 写入中位数低 10.9%，其中一次读取仅 78.266 MiB/s，原因待查。
+
+| Physical test artifact / 实测文件 | SHA-256 |
+| --- | --- |
+| C++ F5 target | `9D52683C084779DEFBA36B497E04509D09560AB88BAE156B1B25BD2DDE92BDFB` |
+| F5 target with Rust file backend | `AD0FEA134503E85690C457867F40A355F994ED2B4F4D79B722D5DE8B5C5640DA` |
+| F5 initiator with command timings | `D248BD259DE9973A445208B63E02DEA0410D4866E1696D4187865D558F174B08` |
+
+Native StorPort mounting, FUA readback and NTFS recovery against the Rust-backed target passed in the software NDK guest. The physical repeat is pending because the prior RDMA driver package removal requires a workstation restart. The remaining C++ migration stages are the NetworkDirect target queue adapter, the user-mode initiator and the iSCSI bridge.
+
+接入 Rust 的 F5 已通过虚拟机里的 StorPort 挂盘、FUA 读回和 NTFS 恢复测试。实体机正在等待重启以完成旧 RDMA 驱动卸载，之后才能复测这些场景。后续 C++ 迁移依次覆盖目标端的 NetworkDirect 队列适配、用户态发起端和 iSCSI 桥。
