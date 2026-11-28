@@ -4391,8 +4391,11 @@ static void WINAPI svcMain(DWORD, LPSTR*) {
     SetServiceStatus(g_ssh, &g_ss);
 }
 
+#include "f5_simconnect.h"
+
 int main(int argc, char** argv) {
     g_startTick = GetTickCount64();
+    if (argc == 2 && strcmp(argv[1], "-simconnect") == 0) return f5sim::run();
     // -checkconfig <path>: validate a config file and stop.  Handled HERE, before the mode
     // is looked at, because it is a mode-less diagnostic: the option parser rejects anything
     // whose argv[1] is not -target/-initiator/-genkey/..., so an option placed there never
@@ -4605,6 +4608,7 @@ int main(int argc, char** argv) {
                "\n"
                "  %s -genkey    [sha256|sha384|sha512]     print a fresh DHHC-1 key\n"
                "  %s -authselftest                         DH-HMAC-CHAP self-test\n"
+               "  %s -simconnect                           in-process RDMA connection self-test\n"
                "\n"
                "  The default subnqn is this project's own target.  For Linux use the\n"
                "  subsystem NQN that linux/nvmet_setup.sh created, e.g.\n"
@@ -4626,7 +4630,7 @@ int main(int argc, char** argv) {
                "  controller after one goes away.  Left at 20 s the self-tests behave\n"
                "  as they always have; a controller reset (`nvme reset`) reconnects on\n"
                "  the kernel's own schedule, so the interop battery raises it.\n",
-               argv[0], argv[0], argv[0], argv[0]);
+               argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
     setvbuf(stdout, nullptr, _IONBF, 0);

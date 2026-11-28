@@ -262,6 +262,13 @@ random file keeps its checksum across a remount.
 
 ## Running
 
+Run `src\f5_interop.exe -simconnect` for the Windows in-process connection test.
+It simulates the NetworkDirect connector, queue pairs and completions. F5 submits and
+handles the NVMe commands. The test connects admin and I/O queues, identifies the
+RAM namespace, writes and verifies 64 KiB, then opens a new session and reads it
+again. The exit code is zero on success. Testing a Windows provider or measuring
+link throughput requires a separate live run.
+
 All 11 suites in order, mutually isolated, ~6 minutes:
 
 ```powershell
