@@ -1,15 +1,24 @@
 @echo off
 rem Build the D1.2 StorPort NVMe/TCP miniport with an x64 WDK.
-rem Usage: build_d2.cmd [--unsigned] [--optimized]
+rem Usage: build_d2.cmd [--unsigned] [--optimized] [--rdma-sim]
 rem By default this reproduces the old unoptimized, locally signed build.
 rem ND_VS_DIR, ND_WDK_ROOT, ND_SDK_ROOT, ND_WDK_VERSION and ND_D2_OUT can override paths.
 rem Set ND_SDK_ROOT separately when the kernel kit came from NuGet.
 setlocal
 set "BUILD_OPT=/Od"
 set "SIGN_DRIVER=1"
+set "DRIVER_NAME=nvmeofnd2"
+set "SIM_DEFINE="
+set "TRANSPORT_OBJ="
 
 :parse
 if "%~1"=="" goto init
+if /I "%~1"=="--rdma-sim" (
+    set "DRIVER_NAME=nvmeofrdsim"
+    set "SIM_DEFINE=/DNVMEOFND_RDMA_SIM"
+    shift /1
+    goto parse
+)
 if /I "%~1"=="--unsigned" (
     set "SIGN_DRIVER=0"
     shift /1
@@ -58,6 +67,7 @@ if not exist "%SDKSHARED%\ntdef.h" (
 )
 set "SRC=%~dp0"
 set "OUT=%ND_D2_OUT%"
+if not defined OUT if defined SIM_DEFINE set "OUT=%SRC%sym\rdsim"
 if not defined OUT set "OUT=%SRC%sym\d2"
 if not exist "%OUT%" mkdir "%OUT%"
 if not exist "%OUT%" exit /b 1
@@ -65,23 +75,27 @@ if not exist "%OUT%" exit /b 1
 set CFLAGS=/nologo /c /kernel /W4 /GS /guard:cf /GF /Gy /Oi /Zl %BUILD_OPT% /D_AMD64_ /DAMD64 /D_WIN64 /D_WIN32_WINNT=0x0A00 /D_WINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /DPOOL_NX_OPTIN=1 /DNDEBUG
 set INCS=/I"%WDKINC%\km" /I"%WDKINC%\km\crt" /I"%SDKSHARED%"
 
-echo Building x64 nvmeofnd2 with WDK %ND_WDK_VERSION%, %BUILD_OPT%
-cl %CFLAGS% %INCS% /Fo"%OUT%\nvmeofnd.obj" "%SRC%nvmeofnd.c"
+echo Building x64 %DRIVER_NAME% with WDK %ND_WDK_VERSION%, %BUILD_OPT%
+cl %CFLAGS% %SIM_DEFINE% %INCS% /Fo"%OUT%\nvmeofnd.obj" "%SRC%nvmeofnd.c"
 if errorlevel 1 (echo CL FAILED nvmeofnd.c & exit /b 2)
 
+if defined SIM_DEFINE goto link_driver
+set TRANSPORT_OBJ="%OUT%\nvmeof_tcpk.obj"
 rem Rename the WSK transport's stub DriverEntry when it is linked into the miniport.
 cl %CFLAGS% %INCS% /DDriverEntry=NvtcpkLibraryEntry /Fo"%OUT%\nvmeof_tcpk.obj" "%SRC%nvmeof_tcpk.c"
 if errorlevel 1 (echo CL FAILED nvmeof_tcpk.c & exit /b 3)
 
-link /nologo /DRIVER:WDM /SUBSYSTEM:NATIVE,1.10 /MACHINE:X64 /GUARD:CF /OPT:REF /OPT:ICF /DEBUG /ENTRY:GsDriverEntry /LIBPATH:"%WDKLIB%\km\x64" /OUT:"%OUT%\nvmeofnd2.sys" "%OUT%\nvmeofnd.obj" "%OUT%\nvmeof_tcpk.obj" ntoskrnl.lib hal.lib wdm.lib storport.lib netio.lib BufferOverflowK.lib
+
+:link_driver
+link /nologo /DRIVER:WDM /SUBSYSTEM:NATIVE,1.10 /MACHINE:X64 /GUARD:CF /OPT:REF /OPT:ICF /DEBUG /ENTRY:GsDriverEntry /LIBPATH:"%WDKLIB%\km\x64" /OUT:"%OUT%\%DRIVER_NAME%.sys" "%OUT%\nvmeofnd.obj" %TRANSPORT_OBJ% ntoskrnl.lib hal.lib wdm.lib storport.lib netio.lib BufferOverflowK.lib
 if errorlevel 1 (echo LINK FAILED & exit /b 4)
 
 if "%SIGN_DRIVER%"=="1" (
-    "%ND_WDK_ROOT%\bin\%ND_WDK_VERSION%\x64\signtool.exe" sign /fd sha256 /s My /n "NVMeoF Test Driver" "%OUT%\nvmeofnd2.sys"
+    "%ND_WDK_ROOT%\bin\%ND_WDK_VERSION%\x64\signtool.exe" sign /fd sha256 /s My /n "NVMeoF Test Driver" "%OUT%\%DRIVER_NAME%.sys"
     if errorlevel 1 (echo SIGN FAILED & exit /b 5)
 ) else (
     echo Unsigned build for compile verification.
 )
 
-dir "%OUT%\nvmeofnd2.sys"
+dir "%OUT%\%DRIVER_NAME%.sys"
 exit /b 0

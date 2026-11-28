@@ -1,0 +1,63 @@
+; SPDX-License-Identifier: Apache-2.0
+; Hardware-free test miniport. RAM contents survive simulated reconnects until reboot.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = SCSIAdapter
+ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+CatalogFile = nvmeofrdsim.cat
+DriverVer   = 11/28/2026,1.0.0.2
+PnpLockdown = 1
+
+[Manufacturer]
+%ProviderName% = Nvmeofrdsim, NTamd64
+
+[Nvmeofrdsim.NTamd64]
+%DeviceDesc% = Nvmeofrdsim_Inst, root\nvmeofrdsim
+
+[Nvmeofrdsim_Inst]
+CopyFiles = Nvmeofrdsim_CopyFiles
+
+; VirtualDevice belongs in the device HARDWARE key, which is what the .HW section's
+; HKR refers to.  Written to the software key instead, the device installs and binds
+; but fails to start with problem 10 (CM_PROB_FAILED_START), because StorPort looks
+; there to decide this is a virtual adapter with no hardware behind it.
+[Nvmeofrdsim_Inst.HW]
+AddReg = Nvmeofrdsim_HW_AddReg
+
+[Nvmeofrdsim_HW_AddReg]
+HKR,, "VirtualDevice", 0x00010001, 1
+
+[Nvmeofrdsim_Inst.Services]
+AddService = nvmeofrdsim, 0x00000002, Nvmeofrdsim_Service
+
+[Nvmeofrdsim_Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %12%\nvmeofrdsim.sys
+LoadOrderGroup = SCSI Miniport
+AddReg         = SimParameters
+
+[SimParameters]
+HKR,Parameters,LinkDown,0x00010003,0
+
+[Nvmeofrdsim_CopyFiles]
+nvmeofrdsim.sys
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+nvmeofrdsim.sys = 1,,
+
+[Strings]
+ProviderName = "Dingtaiqi"
+DeviceDesc   = "NVMe/RDMA simulated StorPort adapter"
+ServiceDesc  = "NVMe/RDMA StorPort test miniport"
+DiskName     = "NVMe/RDMA test namespace"
