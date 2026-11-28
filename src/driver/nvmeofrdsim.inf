@@ -1,5 +1,5 @@
 ; SPDX-License-Identifier: Apache-2.0
-; Hardware-free test miniport. RAM contents survive simulated reconnects until reboot.
+; Hardware-free test miniport. RAM contents survive simulated reconnects while the adapter is present.
 
 [Version]
 Signature   = "$Windows NT$"
@@ -7,7 +7,7 @@ Class       = SCSIAdapter
 ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
 CatalogFile = nvmeofrdsim.cat
-DriverVer   = 11/28/2026,1.0.0.3
+DriverVer   = 11/28/2026,1.0.1.1
 PnpLockdown = 1
 
 [Manufacturer]

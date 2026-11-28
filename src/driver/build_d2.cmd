@@ -1,6 +1,6 @@
 @echo off
 rem Build the D1.2 StorPort NVMe/TCP miniport with an x64 WDK.
-rem Usage: build_d2.cmd [--unsigned] [--optimized] [--rdma-sim]
+rem Usage: build_d2.cmd [--unsigned] [--optimized] [--rdma-sim | --rdma-native]
 rem By default this reproduces the old unoptimized, locally signed build.
 rem ND_VS_DIR, ND_WDK_ROOT, ND_SDK_ROOT, ND_WDK_VERSION and ND_D2_OUT can override paths.
 rem Set ND_SDK_ROOT separately when the kernel kit came from NuGet.
@@ -8,14 +8,31 @@ setlocal
 set "BUILD_OPT=/Od"
 set "SIGN_DRIVER=1"
 set "DRIVER_NAME=nvmeofnd2"
-set "SIM_DEFINE="
+set "TRANSPORT_DEFINE="
 set "TRANSPORT_OBJ="
+set "MINIPORT_SRC=%~dp0nvmeofnd.c"
 
 :parse
 if "%~1"=="" goto init
+if /I "%~1"=="--ndk-provider-test" (
+    if defined TRANSPORT_DEFINE exit /b 1
+    set "DRIVER_NAME=nvmeofndkqa"
+    set "TRANSPORT_DEFINE=/DNVMEOFND_RDMA_NATIVE /DNVMEOFND_NDK_QA"
+    set "MINIPORT_SRC=%~dp0..\..\tests\ndk\miniport.c"
+    shift /1
+    goto parse
+)
+if /I "%~1"=="--rdma-native" (
+    if defined TRANSPORT_DEFINE exit /b 1
+    set "DRIVER_NAME=nvmeofrdma"
+    set "TRANSPORT_DEFINE=/DNVMEOFND_RDMA_NATIVE"
+    shift /1
+    goto parse
+)
 if /I "%~1"=="--rdma-sim" (
+    if defined TRANSPORT_DEFINE exit /b 1
     set "DRIVER_NAME=nvmeofrdsim"
-    set "SIM_DEFINE=/DNVMEOFND_RDMA_SIM"
+    set "TRANSPORT_DEFINE=/DNVMEOFND_RDMA_SIM"
     shift /1
     goto parse
 )
@@ -67,7 +84,9 @@ if not exist "%SDKSHARED%\ntdef.h" (
 )
 set "SRC=%~dp0"
 set "OUT=%ND_D2_OUT%"
-if not defined OUT if defined SIM_DEFINE set "OUT=%SRC%sym\rdsim"
+if not defined OUT if "%DRIVER_NAME%"=="nvmeofndkqa" set "OUT=%SRC%sym\ndkqa"
+if not defined OUT if "%DRIVER_NAME%"=="nvmeofrdma" set "OUT=%SRC%sym\rdma"
+if not defined OUT if defined TRANSPORT_DEFINE set "OUT=%SRC%sym\rdsim"
 if not defined OUT set "OUT=%SRC%sym\d2"
 if not exist "%OUT%" mkdir "%OUT%"
 if not exist "%OUT%" exit /b 1
@@ -76,10 +95,10 @@ set CFLAGS=/nologo /c /kernel /W4 /GS /guard:cf /GF /Gy /Oi /Zl %BUILD_OPT% /D_A
 set INCS=/I"%WDKINC%\km" /I"%WDKINC%\km\crt" /I"%SDKSHARED%"
 
 echo Building x64 %DRIVER_NAME% with WDK %ND_WDK_VERSION%, %BUILD_OPT%
-cl %CFLAGS% %SIM_DEFINE% %INCS% /Fo"%OUT%\nvmeofnd.obj" "%SRC%nvmeofnd.c"
+cl %CFLAGS% %TRANSPORT_DEFINE% %INCS% /Fo"%OUT%\nvmeofnd.obj" "%MINIPORT_SRC%"
 if errorlevel 1 (echo CL FAILED nvmeofnd.c & exit /b 2)
 
-if defined SIM_DEFINE goto link_driver
+if defined TRANSPORT_DEFINE goto link_driver
 set TRANSPORT_OBJ="%OUT%\nvmeof_tcpk.obj"
 rem Rename the WSK transport's stub DriverEntry when it is linked into the miniport.
 cl %CFLAGS% %INCS% /DDriverEntry=NvtcpkLibraryEntry /Fo"%OUT%\nvmeof_tcpk.obj" "%SRC%nvmeof_tcpk.c"

@@ -1,0 +1,27 @@
+Host=YINSHIBAI F5=46562551259366507B3C2032D4FA1D81C7362BA22515AF753A1A64EB5EAB0EE0
+以太网 4 HP InfiniBand FDR/Ethernet 10Gb/40Gb 2-port 544+FLR-QSFP Ethernet Adapter #5 Up 40 Gbps 5.50.14740.1
+以太网 5 HP InfiniBand FDR/Ethernet 10Gb/40Gb 2-port 544+FLR-QSFP Ethernet Adapter #6 Up 40 Gbps 5.50.14740.1
+idle port #5 RDMA-in=0 RDMA-out=0
+idle port #6 RDMA-in=0 RDMA-out=0
+queues initiator failures: 0
+queues target failures: 0
+target io per queue: q1=70 q2=2 q3=2 q4=2 q5=0 q6=0 q7=0 q8=0
+target summary: controllers=1 connects=1 discLogReads=0 ioQueuesGranted=4 ioQueuesConnected=4 ioCommands=75 flushes=1 written=151552 read=151552 invalidatesServed=0 keepAlives=2 katoMs=120000 deferredAers=4 unknownAdmin=2 unknownIo=0 zeroesCommands=0 dsmCommands=0 bytesZeroed=0 authSends=0 authReceives=0 authRefused=0 authAborted=0 authFatal=0
+queues port #5 RDMA-in=166700 RDMA-out=190950
+queues port #6 RDMA-in=178800 RDMA-out=178430
+push initiator failures: 0
+push target failures: 0
+target io per queue: q1=1025 q2=0 q3=0 q4=0 q5=0 q6=0 q7=0 q8=0
+target summary: controllers=1 connects=1 discLogReads=0 ioQueuesGranted=4 ioQueuesConnected=4 ioCommands=1024 flushes=1 written=67108864 read=0 invalidatesServed=0 keepAlives=2 katoMs=120000 deferredAers=4 unknownAdmin=1 unknownIo=0 zeroesCommands=0 dsmCommands=0 bytesZeroed=0 authSends=0 authReceives=0 authRefused=0 authAborted=0 authFatal=0
+push port #5 RDMA-in=68272396 RDMA-out=199956
+push port #6 RDMA-in=105396 RDMA-out=70301956
+push SHA256 26CE8CCA3E08FC6975BF14EA51634758DFA996725C998E26DC6BD4CBBDA02CEB (67108864 bytes)
+dump initiator failures: 0
+dump target failures: 0
+target io per queue: q1=1024 q2=0 q3=0 q4=0 q5=0 q6=0 q7=0 q8=0
+target summary: controllers=1 connects=1 discLogReads=0 ioQueuesGranted=4 ioQueuesConnected=4 ioCommands=1024 flushes=0 written=0 read=67108864 invalidatesServed=0 keepAlives=2 katoMs=120000 deferredAers=4 unknownAdmin=1 unknownIo=0 zeroesCommands=0 dsmCommands=0 bytesZeroed=0 authSends=0 authReceives=0 authRefused=0 authAborted=0 authFatal=0
+dump port #5 RDMA-in=127144 RDMA-out=70276260
+dump port #6 RDMA-in=68246400 RDMA-out=221284
+dump SHA256 26CE8CCA3E08FC6975BF14EA51634758DFA996725C998E26DC6BD4CBBDA02CEB (67108864 bytes)
+PASS physical two-port loopback, four queues, file push/flush, independent target hash, file dump
+HWTEST-FINAL 0

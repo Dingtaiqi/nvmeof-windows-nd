@@ -19,6 +19,8 @@ if errorlevel 1 (echo VCVARS FAILED & exit /b 1)
 
 if not defined ND_WDK_ROOT set "ND_WDK_ROOT=%ProgramFiles(x86)%\Windows Kits\10"
 if not defined ND_WDK_VERSION set "ND_WDK_VERSION=10.0.26100.0"
+if not defined ND_SDK_ROOT set "ND_SDK_ROOT=%ND_WDK_ROOT%"
+set "SDKSHARED=%ND_SDK_ROOT%\Include\%ND_WDK_VERSION%\shared"
 set "WDKINC=%ND_WDK_ROOT%\Include\%ND_WDK_VERSION%"
 set "WDKLIB=%ND_WDK_ROOT%\Lib\%ND_WDK_VERSION%"
 if not exist "%WDKINC%\km\ndkpi.h" (
@@ -37,14 +39,14 @@ if not exist "%OUT%" mkdir "%OUT%"
 if not exist "%OUT%" exit /b 1
 
 set CFLAGS=/nologo /c /kernel /W4 /GS /guard:cf /GF /Gy /Zl /D_AMD64_ /DAMD64 /D_WIN64 /D_WIN32_WINNT=0x0A00 /D_WINVER=0x0A00 /DNTDDI_VERSION=0x0A00000C /DPOOL_NX_OPTIN=1 /DNDEBUG
-set INCS=/I"%WDKINC%\km" /I"%WDKINC%\km\crt" /I"%WDKINC%\shared"
+set INCS=/I"%WDKINC%\km" /I"%WDKINC%\km\crt" /I"%SDKSHARED%"
 
 echo === compiling nvmeofk.c ===
 cl %CFLAGS% %INCS% /Fo"%OUT%\nvmeofk.obj" "%SRC%nvmeofk.c"
 if errorlevel 1 (echo CL FAILED nvmeofk.c & exit /b 2)
 
 echo === linking ===
-link /nologo /DRIVER:WDM /SUBSYSTEM:NATIVE,1.10 /MACHINE:X64 /GUARD:CF /OPT:REF /OPT:ICF /DEBUG /ENTRY:GsDriverEntry /LIBPATH:"%WDKLIB%\km\x64" /OUT:"%OUT%\%NAME%.sys" "%OUT%\nvmeofk.obj" ntoskrnl.lib hal.lib wdm.lib netio.lib BufferOverflowK.lib
+link /nologo /DRIVER /SUBSYSTEM:NATIVE,1.10 /MACHINE:X64 /GUARD:CF /OPT:REF /OPT:ICF /DEBUG /ENTRY:GsDriverEntry /LIBPATH:"%WDKLIB%\km\x64" /OUT:"%OUT%\%NAME%.sys" "%OUT%\nvmeofk.obj" ntoskrnl.lib hal.lib wdm.lib netio.lib BufferOverflowK.lib
 if errorlevel 1 (echo LINK FAILED & exit /b 4)
 
 echo === result ===

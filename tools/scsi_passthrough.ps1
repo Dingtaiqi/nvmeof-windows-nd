@@ -50,7 +50,7 @@ public static class NvmeofScsi {
         return Execute(drive, cdb, data, !write, out transferred);
     }
 
-    static string Execute(int drive, byte[] cdb, byte[] data, bool read, out uint transferred) {
+    public static string Execute(int drive, byte[] cdb, byte[] data, bool read, out uint transferred) {
         transferred = 0;
         if (cdb.Length > 16) throw new Exception("CDB longer than 16 bytes");
         string path = @"\\.\PhysicalDrive" + drive;

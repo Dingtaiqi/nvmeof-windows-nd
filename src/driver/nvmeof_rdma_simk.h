@@ -224,7 +224,8 @@ static NTSTATUS RdSimSubmit(RDSIM_QUEUE* queue, NVTCPK_CMD* cmd)
     sqe.flags = NVMEOF_CMD_FLAGS_METABUF;
     sqe.command_id = ++queue->NextCid;
     sqe.nsid = cmd->nsid;
-    sqe.cdw10 = cmd->cdw10;
+    sqe.cdw10 = (UINT32)cmd->cdw10_11;
+    sqe.cdw11 = (UINT32)(cmd->cdw10_11 >> 32);
     sqe.cdw12 = cmd->cdw12;
     if (len) nvmeof_sgl_set_keyed(&sqe.dptr, (ULONG_PTR)mapped, len, queue->Key);
     else nvmeof_sgl_set_null(&sqe.dptr);
@@ -249,13 +250,13 @@ static NTSTATUS RdSimBatch(PVOID conn, NVTCPK_CMD* cmds, ULONG count)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS RdSimCommand(PVOID conn, UCHAR op, ULONG nsid, ULONG cdw10, ULONG cdw12,
+static NTSTATUS RdSimCommand(PVOID conn, UCHAR op, ULONG nsid, ULONGLONG cdw10_11, ULONG cdw12,
                              PVOID input, ULONG inBytes, PVOID output, ULONG outBytes, UCHAR* status)
 {
     NVTCPK_CMD cmd = {0};
     cmd.opcode = op;
     cmd.nsid = nsid;
-    cmd.cdw10 = cdw10;
+    cmd.cdw10_11 = cdw10_11;
     cmd.cdw12 = cdw12;
     cmd.inData = input;
     cmd.inBytes = inBytes;

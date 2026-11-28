@@ -42,13 +42,8 @@
  *      KeInitializeEvent on a live dispatcher object corrupts a wait list, and
  *      that specific mistake is what took this project's machine down with 0xA.
  *
- *   4. Every wait has a timeout and a timeout is never ignored: it poisons the
- *      connection.  A poisoned connection is never closed and never freed,
- *      because a WSK request that timed out still owns its IRP, its buffer and
- *      its MDL - and wsk.h says it is illegal to call WskCloseSocket while a
- *      WSK call has not returned control.  So the poison path leaks on purpose,
- *      logs the leak, and refuses to touch the connection again.  A leak is
- *      survivable; a use-after-free at DISPATCH_LEVEL is a bugcheck.
+ *   4. A deadline cancels a pending transfer and drains its IRP before reuse.
+ *      Socket creation and close retain the provider's terminal status.
  *
  *   5. Every step is appended to a log buffer and written to the registry, so
  *      that if anything goes wrong the evidence is already on disk.  The write
@@ -155,7 +150,6 @@
 #define NVMEOF_TCPK_SEND_MS        10000u
 #define NVMEOF_TCPK_RECV_MS        30000u    /* one command's response             */
 #define NVMEOF_TCPK_CLOSE_MS       10000u
-#define NVMEOF_TCPK_CANCEL_MS       1000u
 
 /* A peer asking for a capsule data alignment larger than this is not a peer that
  * this transport can serve out of a 4 KiB in-capsule window, and it is also the
@@ -419,8 +413,6 @@ typedef struct _NVMEOF_TCPK_ASYNC {
     LONG     seq;            /* operation number this context was last armed for */
     LONG     doneSeq;        /* operation number of the completion that ended it */
     BOOLEAN  initialized;
-    BOOLEAN  dead;           /* a timed-out operation may still complete at any
-                              * time; the connection is poisoned when this is set */
 } NVMEOF_TCPK_ASYNC;
 
 /* Measurement, not theory.  Three questions that a failure report has to answer
@@ -495,11 +487,6 @@ static void NvtcpkStepStart(NVMEOF_TCPK_ASYNC* a)
         KeInitializeEvent(&a->done, NotificationEvent, FALSE);
         a->initialized = TRUE;
     } else {
-        if (a->dead) {
-            /* Signalling this event late is harmless; reinitialising it is not,
-             * and that no longer happens. */
-            NvtcpkLogF("!! async context %p was left dead by a timeout and is being reused", a);
-        }
         KeResetEvent(&a->done);
     }
     a->status = STATUS_PENDING;
@@ -530,22 +517,15 @@ static NTSTATUS NvtcpkStepFinish(NTSTATUS callStatus, NVMEOF_TCPK_ASYNC* a, ULON
     if (callStatus == STATUS_PENDING) {
         t.QuadPart = -((LONGLONG)waitMs * 10000);
         if (KeWaitForSingleObject(&a->done, Executive, KernelMode, FALSE, &t) == STATUS_TIMEOUT) {
+            NvtcpkLogF("!! %s: deadline %u ms elapsed, draining the provider IRP", what, waitMs);
+            if (cancelIrp != NULL) (void)IoCancelIrp(cancelIrp);
+            // The completion owns its buffers and references this image. A cancel
+            // request can race with success. Always wait for the terminal callback.
+            KeWaitForSingleObject(&a->done, Executive, KernelMode, FALSE, NULL);
             if (cancelIrp != NULL) {
-                (void)IoCancelIrp(cancelIrp);
-                t.QuadPart = -((LONGLONG)NVMEOF_TCPK_CANCEL_MS * 10000);
-                if (KeWaitForSingleObject(&a->done, Executive, KernelMode, FALSE, &t) == STATUS_SUCCESS) {
-                    InterlockedDecrement(&g_opsInFlight);
-                    NvtcpkLogF("!! %s: timed out after %u ms; IRP completed after cancellation request",
-                               what, waitMs);
-                    return STATUS_IO_TIMEOUT;
-                }
+                InterlockedDecrement(&g_opsInFlight);
+                return STATUS_IO_TIMEOUT;
             }
-            a->dead = TRUE;
-            InterlockedDecrement(&g_opsInFlight);
-            NvtcpkLogF("!! %s: no completion after %u ms; its IRP and buffers are still owned by WSK,"
-                       " so this connection is poisoned and will be leaked rather than freed",
-                       what, waitMs);
-            return STATUS_IO_TIMEOUT;
         }
         st = a->status;
     } else if (NT_SUCCESS(callStatus)) {
@@ -603,7 +583,6 @@ typedef struct _NVMEOF_TCPK_CONN {
     LIST_ENTRY                link;
     BOOLEAN                   linked;      /* still on g_connList             */
     BOOLEAN                   immortal;    /* leaked on purpose, never freed   */
-    BOOLEAN                   poisoned;    /* a wait timed out: hands off      */
     BOOLEAN                   broken;      /* protocol error: stream is garbage */
     BOOLEAN                   needReconnect; /* the peer closed: re-establish  */
     LONG                      refs;        /* 1 = the list's own reference      */
@@ -635,7 +614,7 @@ typedef struct _NVMEOF_TCPK_CONN {
 
 /* Defined below their first use (NvtcpOpen's failure path frees through them). */
 static void NvtcpkFreeBuffers(PNVMEOF_TCPK_CONN c);
-static NTSTATUS NvtcpkCommandEx(PVOID conn, UINT8 opcode, UINT32 nsid, UINT32 cdw10,
+static NTSTATUS NvtcpkCommandEx(PVOID conn, UINT8 opcode, UINT32 nsid, UINT64 cdw10_11,
                                 UINT32 cdw12, PVOID inData, ULONG inBytes,
                                 PVOID outData, ULONG outBytes, UINT8* statusOut,
                                 ULONG* dataLenOut);
@@ -647,7 +626,6 @@ static LIST_ENTRY  g_connList = { &g_connList, &g_connList };
 static KSPIN_LOCK  g_connLock;
 static LONG        g_globalsReady = 0;
 static LONG        g_openCount = 0;
-static LONG        g_poisonCount = 0;
 
 /* KeInitializeSpinLock writes the statically-zero state, so publishing it behind
  * one interlocked exchange means the loser of a first-call race finds the list
@@ -656,18 +634,6 @@ static void NvtcpkGlobalsInit(void)
 {
     if (InterlockedCompareExchange(&g_globalsReady, 1, 0) == 0) {
         KeInitializeSpinLock(&g_connLock);
-    }
-}
-
-/* A timeout is the one failure that must never be handled by freeing anything:
- * the WSK request still owns its IRP, and that IRP's completion routine points
- * into this connection.  Marking the connection poisoned makes every later call
- * refuse it and makes NvtcpClose leak it on purpose instead of freeing it. */
-static void NvtcpkSetPoisoned(PNVMEOF_TCPK_CONN c)
-{
-    if (!c->poisoned) {
-        c->poisoned = TRUE;
-        InterlockedIncrement(&g_poisonCount);
     }
 }
 
@@ -772,11 +738,7 @@ static NTSTATUS NvtcpkSetSockOpt(PNVMEOF_TCPK_CONN c, ULONG option, ULONG value)
     st = cd->WskControlSocket(c->socket, WskSetOption, option,
                               NVMEOF_TCPK_SOL_SOCKET, sizeof(value), &value,
                               0, NULL, NULL, irp);
-    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_HS_MS, NULL, "WskSetOption");
-    if (st == STATUS_IO_TIMEOUT) {
-        NvtcpkSetPoisoned(c);
-        return st;                      /* IRP still owned by WSK: leak it */
-    }
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_HS_MS, irp, "WskSetOption");
     NvtcpkIrpFree(irp);
     return st;
 }
@@ -796,10 +758,6 @@ static NTSTATUS NvtcpkSocketCreate(PNVMEOF_TCPK_CONN c, PWSK_CLIENT client)
                       WSK_FLAG_CONNECTION_SOCKET, c, &g_socketDispatch,
                       NULL, NULL, NULL, irp);
     st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_HS_MS, NULL, "WskSocket");
-    if (st == STATUS_IO_TIMEOUT) {
-        NvtcpkSetPoisoned(c);
-        return st;                      /* IRP still owned by WSK: leak it */
-    }
     NvtcpkIrpFree(irp);
     if (NT_SUCCESS(st)) {
         /* PFN_WSK_SOCKET returns the new socket in Irp->IoStatus.Information. */
@@ -815,9 +773,9 @@ static NTSTATUS NvtcpkSocketCreate(PNVMEOF_TCPK_CONN c, PWSK_CLIENT client)
             const ULONG win = 1024u * 1024u;
             NTSTATUS o1 = NvtcpkSetSockOpt(c, NVMEOF_TCPK_SO_RCVBUF, win);
             NTSTATUS o2;
-            if (c->poisoned) return o1;
+
             o2 = NvtcpkSetSockOpt(c, NVMEOF_TCPK_SO_SNDBUF, win);
-            if (c->poisoned) return o2;
+
             NvtcpkLogF("socket buffers (IRP issued): RCVBUF 0x%08X SNDBUF 0x%08X, 1 MiB asked",
                        (unsigned)o1, (unsigned)o2);
         }
@@ -846,11 +804,7 @@ static NTSTATUS NvtcpkBind(PNVMEOF_TCPK_CONN c)
     }
     NvtcpkStepStart(&c->async);
     st = NvtcpkDispatch(c)->WskBind(c->socket, (PSOCKADDR)&local, 0, irp);
-    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_HS_MS, NULL, "WskBind");
-    if (st == STATUS_IO_TIMEOUT) {
-        NvtcpkSetPoisoned(c);
-        return st;
-    }
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_HS_MS, irp, "WskBind");
     NvtcpkIrpFree(irp);
     return st;
 }
@@ -865,11 +819,7 @@ static NTSTATUS NvtcpkConnect(PNVMEOF_TCPK_CONN c)
     }
     NvtcpkStepStart(&c->async);
     st = NvtcpkDispatch(c)->WskConnect(c->socket, (PSOCKADDR)&c->remote, 0, irp);
-    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_CONNECT_MS, NULL, "WskConnect");
-    if (st == STATUS_IO_TIMEOUT) {
-        NvtcpkSetPoisoned(c);
-        return st;
-    }
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_CONNECT_MS, irp, "WskConnect");
     NvtcpkIrpFree(irp);
     return st;
 }
@@ -892,10 +842,6 @@ static NTSTATUS NvtcpkSocketClose(PNVMEOF_TCPK_CONN c)
     NvtcpkStepStart(&c->async);
     st = NvtcpkDispatch(c)->WskCloseSocket(c->socket, irp);
     st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_CLOSE_MS, NULL, "WskCloseSocket");
-    if (st == STATUS_IO_TIMEOUT) {
-        NvtcpkSetPoisoned(c);
-        return st;
-    }
     NvtcpkIrpFree(irp);
     if (NT_SUCCESS(st)) {
         c->socket = NULL;
@@ -945,9 +891,9 @@ static void NvtcpkDiagDump(PNVMEOF_TCPK_CONN c, const char* why)
     ULONG i;
 
     NvtcpkLogF("--- %s after %u commands: conn %p cidNext=%u ok=%u in=%u out=%u"
-               " broken=%u poisoned=%u needReconnect=%u reconnects=%u",
+               " broken=%u needReconnect=%u reconnects=%u",
                why, g_diagSeen, c, (unsigned)c->cidNext, c->commands, c->bytesIn,
-               c->bytesOut, (unsigned)c->broken, (unsigned)c->poisoned,
+               c->bytesOut, (unsigned)c->broken,
                (unsigned)c->needReconnect, (unsigned)c->reconnects);
     NvtcpkLogF("    irps: alloc=%u free=%u outstanding=%u | ops: issued=%u inFlight=%u"
                " maxInFlight=%u completions=%u staleCompletions=%u",
@@ -1024,7 +970,7 @@ static NTSTATUS NvtcpkSend(PNVMEOF_TCPK_CONN c, ULONG len)
     NvtcpkStepStart(&c->async);
     st = d->WskSend(c->socket, &buf, WSK_FLAG_NODELAY, irp);
     callSt = st;
-    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_SEND_MS, c->standard ? irp : NULL, "WskSend");
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_SEND_MS, irp, "WskSend");
     if (g_diagCur != NULL) {
         g_diagCur->callSt = callSt;
         g_diagCur->irpSt = c->async.status;
@@ -1040,10 +986,6 @@ static NTSTATUS NvtcpkSend(PNVMEOF_TCPK_CONN c, ULONG len)
                    (unsigned)c->async.info, (unsigned)(allocNow - freeNow));
     }
     g_sendSeen++;
-    if (st == STATUS_IO_TIMEOUT && (!c->standard || c->async.dead)) {
-        NvtcpkSetPoisoned(c);
-        return st;                      /* IRP, MDL and buffer stay with WSK */
-    }
     NvtcpkIrpFree(irp);
     if (NT_SUCCESS(st)) {
         c->bytesOut += len;
@@ -1090,11 +1032,7 @@ static NTSTATUS NvtcpkRecvSome(PNVMEOF_TCPK_CONN c, ULONG off, ULONG length,
     buf.Length = length;
     NvtcpkStepStart(&c->async);
     st = d->WskReceive(c->socket, &buf, flags, irp);
-    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_RECV_MS, c->standard ? irp : NULL, "WskReceive");
-    if (st == STATUS_IO_TIMEOUT && (!c->standard || c->async.dead)) {
-        NvtcpkSetPoisoned(c);
-        return st;                      /* IRP, MDL and buffer stay with WSK */
-    }
+    st = NvtcpkStepFinish(st, &c->async, NVMEOF_TCPK_RECV_MS, irp, "WskReceive");
     bytes = c->async.info;
     NvtcpkIrpFree(irp);
     if (!NT_SUCCESS(st)) {
@@ -1140,7 +1078,7 @@ static NTSTATUS NvtcpkRecv(PNVMEOF_TCPK_CONN c, ULONG off, ULONG want)
 /* ------------------------------------------------------------------------- */
 
 static void NvtcpkBuildSqe(PUCHAR sqe, UCHAR opcode, USHORT cid, UINT32 nsid,
-                           UINT32 cdw10, UINT32 cdw12)
+                           UINT64 cdw10_11, UINT32 cdw12)
 {
     RtlZeroMemory(sqe, NVMEOF_TCP_SQE_LEN);
     sqe[0] = opcode;
@@ -1152,8 +1090,8 @@ static void NvtcpkBuildSqe(PUCHAR sqe, UCHAR opcode, USHORT cid, UINT32 nsid,
     sqe[3] = (UCHAR)((cid >> 8) & 0xFF);
     nvmeofTcpPut32(sqe, 4, nsid);
     /* +8..+23 MPTR, +24..+39 DPTR: zero */
-    nvmeofTcpPut32(sqe, NVMEOF_TCPK_SQE_CDW10, cdw10);
-    nvmeofTcpPut32(sqe, NVMEOF_TCPK_SQE_CDW11, 0);
+    nvmeofTcpPut32(sqe, NVMEOF_TCPK_SQE_CDW10, (UINT32)cdw10_11);
+    nvmeofTcpPut32(sqe, NVMEOF_TCPK_SQE_CDW11, (UINT32)(cdw10_11 >> 32));
     nvmeofTcpPut32(sqe, NVMEOF_TCPK_SQE_CDW12, cdw12);
     /* +52..+63 CDW13..CDW15: zero */
 }
@@ -1560,7 +1498,7 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
             staged = 0;
         }
         cmd->cid = c->cidNext++;
-        NvtcpkBuildSqe(sqe, cmd->opcode, cmd->cid, cmd->nsid, cmd->cdw10, cmd->cdw12);
+        NvtcpkBuildSqe(sqe, cmd->opcode, cmd->cid, cmd->nsid, cmd->cdw10_11, cmd->cdw12);
         nvmeofTcpStdSgl(sqe, cmd->inBytes + cmd->outBytes, inlineBytes != 0);
         staged += NvtcpkStdBuildCapsule(c, (PUCHAR)c->pduBuf + staged, sqe,
                                        cmd->inData, inlineBytes);
@@ -1672,13 +1610,6 @@ static NTSTATUS NvtcpkReconnect(PNVMEOF_TCPK_CONN c, const char* why)
 {
     NTSTATUS st;
 
-    if (c->poisoned) {
-        /* A timed-out WSK request still owns its IRP, its buffer and its socket:
-         * that connection must never be touched again, not even to replace it. */
-        NvtcpkLogF("!! reconnect (%s): connection %p was poisoned by a timeout; not touching it",
-                   why, c);
-        return STATUS_DEVICE_NOT_READY;
-    }
     InterlockedIncrement(&g_reconnects);
     InterlockedIncrement(&c->reconnects);
     NvtcpkLogF("=== reconnect (%s): rebuilding connection %p to %u.%u.%u.%u:%u, old socket=%p ===",
@@ -1693,9 +1624,6 @@ static NTSTATUS NvtcpkReconnect(PNVMEOF_TCPK_CONN c, const char* why)
     /* The old socket is dead, but it is still an object WSK owns; closing it
      * first is what keeps the socket count from growing by one per reconnect. */
     st = NvtcpkSocketClose(c);
-    if (c->poisoned) {
-        return STATUS_DEVICE_NOT_READY;    /* the close itself timed out: hands off */
-    }
     if (!NT_SUCCESS(st)) {
         NvtcpkLogF("!! reconnect: WskCloseSocket on the dead socket returned 0x%08X %s;"
                    " abandoning that socket object and building a new one",
@@ -1710,7 +1638,7 @@ static NTSTATUS NvtcpkReconnect(PNVMEOF_TCPK_CONN c, const char* why)
         return st;
     }
     st = NvtcpkBind(c);
-    if (c->poisoned) return st;
+
     if (!NT_SUCCESS(st)) {
         NvtcpkLogF("reconnect: WskBind(wildcard) = 0x%08X (continuing to connect unbound)", st);
     }
@@ -1836,7 +1764,7 @@ static NTSTATUS NvtcpkOpen(WSK_REGISTRATION* reg, WSK_PROVIDER_NPI* provider,
 
     /* Bind is best effort; a failure here is logged and connect is tried anyway. */
     st = NvtcpkBind(c);
-    if (c->poisoned) goto fail_close;
+
     if (!NT_SUCCESS(st)) {
         NvtcpkLogF("WskBind(wildcard) = 0x%08X (continuing to connect unbound)", st);
     }
@@ -1883,23 +1811,7 @@ static NTSTATUS NvtcpkOpen(WSK_REGISTRATION* reg, WSK_PROVIDER_NPI* provider,
 fail_close:
     /* A failed bring-up must not leave a socket behind: that is exactly the
      * dangling state that cost this project delayed bugchecks. */
-    if (c->poisoned) {
-        NvtcpkLogF("NvtcpOpen failed 0x%08X AND the connection is poisoned, so its socket and"
-                   " buffers are leaked instead of freed", st);
-        c->immortal = TRUE;
-        NvtcpkLogFlush();
-        return st;
-    }
     st2 = NvtcpkSocketClose(c);
-    if (c->poisoned) {
-        /* The close itself timed out, so the socket is still owned by WSK and the
-         * buffers describe pages it may still write into. */
-        c->immortal = TRUE;
-        NvtcpkLogF("!! NvtcpOpen failed 0x%08X and closing the socket timed out; the connection"
-                   " is leaked rather than freed", st);
-        NvtcpkLogFlush();
-        return st;
-    }
     if (!NT_SUCCESS(st2)) {
         /* No operation was ever left pending, so the provider cannot be holding
          * these MDLs; the buffers are released.  The socket object itself is not
@@ -2030,19 +1942,6 @@ NTSTATUS NvtcpClose(_In_ PVOID conn)
     }
     KeReleaseSpinLock(&g_connLock, irql);
 
-    if (c->poisoned) {
-        /* A timed-out request still owns its IRP and buffer.  wsk.h forbids
-         * WskCloseSocket while a WSK call has not returned control, so the whole
-         * connection is abandoned here - logged, counted, and never touched again. */
-        c->immortal = TRUE;
-        NvtcpkLogF("!! NvtcpClose: connection %p was poisoned by a timeout; its socket and"
-                   " buffers are deliberately leaked (%u bytes held). Reboot or let the peer"
-                   " time out: do not free it", c, (unsigned)(c->pduCapacity + NVMEOF_TCPK_RSP_BYTES));
-        NvtcpkLogFlush();
-        NvtcpkTraceValue(L"nvtcpk_poisoned", (ULONG)InterlockedCompareExchange(&g_poisonCount, 0, 0));
-        NvtcpkDropRef(c);
-        return STATUS_SUCCESS;
-    }
 
     st = NvtcpkTeardown(c);
     if (!NT_SUCCESS(st)) {
@@ -2336,7 +2235,7 @@ static NTSTATUS NvtcpkRecvReadStream(PNVMEOF_TCPK_CONN c, USHORT cid,
 }
 
 static NTSTATUS NvtcpkTransaction(PNVMEOF_TCPK_CONN c, UINT8 opcode, UINT32 nsid,
-                                  UINT32 cdw10, UINT32 cdw12,
+                                  UINT64 cdw10_11, UINT32 cdw12,
                                   PVOID inData, ULONG inBytes,
                                   PVOID outData, ULONG outBytes,
                                   UINT8* statusOut, ULONG* dataLenOut)
@@ -2364,7 +2263,7 @@ static NTSTATUS NvtcpkTransaction(PNVMEOF_TCPK_CONN c, UINT8 opcode, UINT32 nsid
     capsuleBytes = bigWrite ? 0 : inBytes;
 
     cid = c->cidNext++;
-    NvtcpkBuildSqe(sqe, opcode, cid, nsid, cdw10, cdw12);
+    NvtcpkBuildSqe(sqe, opcode, cid, nsid, cdw10_11, cdw12);
 
     /* In-capsule data starts after the SQE, at the peer's alignment.  With the
      * cpda every implementation in practice negotiates (4) this is 72 and the
@@ -2394,7 +2293,7 @@ static NTSTATUS NvtcpkTransaction(PNVMEOF_TCPK_CONN c, UINT8 opcode, UINT32 nsid
     }
 
     st = NvtcpkSend(c, total);
-    if (!NT_SUCCESS(st) && NvtcpkIsSocketLoss(st) && !c->poisoned) {
+    if (!NT_SUCCESS(st) && NvtcpkIsSocketLoss(st)) {
         /* The peer closed the connection and this capsule never left (the send
          * completed with Information = 0), so the command has not run and may be
          * sent again.  One reconnect, one resend: no loop, no backoff, and no
@@ -2698,7 +2597,7 @@ static NTSTATUS NvtcpkBatchEx(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG n)
         m->status = 0xFF;
         m->dataLen = 0;
         m->cid = c->cidNext++;
-        NvtcpkBuildSqe(sqe, m->opcode, m->cid, m->nsid, m->cdw10, m->cdw12);
+        NvtcpkBuildSqe(sqe, m->opcode, m->cid, m->nsid, m->cdw10_11, m->cdw12);
         capsuleBytes = (m->inBytes > NVMEOF_TCPK_MAX_DATA) ? 0 : m->inBytes;
         pdo = nvmeofTcpPduTotal(NVMEOF_TCP_CCMD_HDR_LEN, 0, c->cpda);
         if (pdo + capsuleBytes > NVMEOF_TCPK_BUF_BYTES) {
@@ -2888,10 +2787,6 @@ NTSTATUS NvtcpkBatch(PVOID conn, NVTCPK_CMD* cmds, ULONG n)
     if (c == NULL) {
         return STATUS_INVALID_HANDLE;
     }
-    if (c->poisoned) {
-        NvtcpkDropRef(c);
-        return STATUS_DEVICE_NOT_READY;
-    }
     if (!c->standard && n > NVMEOF_TCPK_LEGACY_BATCH_MAX) {
         NvtcpkDropRef(c);
         return STATUS_INVALID_PARAMETER;
@@ -2925,7 +2820,7 @@ NTSTATUS NvtcpkBatch(PVOID conn, NVTCPK_CMD* cmds, ULONG n)
     return NvtcpkBatchEx(c, cmds, n);
 }
 
-static NTSTATUS NvtcpkCommandEx(PVOID conn, UINT8 opcode, UINT32 nsid, UINT32 cdw10,
+static NTSTATUS NvtcpkCommandEx(PVOID conn, UINT8 opcode, UINT32 nsid, UINT64 cdw10_11,
                                 UINT32 cdw12, PVOID inData, ULONG inBytes,
                                 PVOID outData, ULONG outBytes, UINT8* statusOut,
                                 ULONG* dataLenOut)
@@ -2965,12 +2860,6 @@ static NTSTATUS NvtcpkCommandEx(PVOID conn, UINT8 opcode, UINT32 nsid, UINT32 cd
     if (c == NULL) {
         NvtcpkLogF("command 0x%02X: %p is not an open connection", (unsigned)opcode, conn);
         return STATUS_INVALID_HANDLE;
-    }
-    if (c->poisoned) {
-        NvtcpkLogF("command 0x%02X: connection %p was poisoned by a timeout; refusing",
-                   (unsigned)opcode, c);
-        NvtcpkDropRef(c);
-        return STATUS_DEVICE_NOT_READY;
     }
     if (c->broken) {
         /* A protocol error left the byte stream out of step.  A TCP stream cannot be
@@ -3016,7 +2905,7 @@ static NTSTATUS NvtcpkCommandEx(PVOID conn, UINT8 opcode, UINT32 nsid, UINT32 cd
         USHORT status;
         uint64_t result;
         ULONG capsuleBytes = inBytes <= c->inlineLimit ? inBytes : 0;
-        NvtcpkBuildSqe(sqe, opcode, c->cidNext++, nsid, cdw10, cdw12);
+        NvtcpkBuildSqe(sqe, opcode, c->cidNext++, nsid, cdw10_11, cdw12);
         nvmeofTcpStdSgl(sqe, inBytes + outBytes, capsuleBytes != 0);
         st = NvtcpkStdExchange(c, sqe, inData, inBytes, capsuleBytes, outData, outBytes,
                                &status, &result);
@@ -3029,7 +2918,7 @@ static NTSTATUS NvtcpkCommandEx(PVOID conn, UINT8 opcode, UINT32 nsid, UINT32 cd
                        (unsigned)c->qid, (unsigned)opcode, (unsigned)st);
         }
     } else {
-        st = NvtcpkTransaction(c, opcode, nsid, cdw10, cdw12, inData, inBytes,
+        st = NvtcpkTransaction(c, opcode, nsid, cdw10_11, cdw12, inData, inBytes,
                                outData, outBytes, statusOut, dataLenOut);
     }
 
@@ -3040,12 +2929,12 @@ static NTSTATUS NvtcpkCommandEx(PVOID conn, UINT8 opcode, UINT32 nsid, UINT32 cd
 }
 
 NTSTATUS NvtcpCommand(_In_ PVOID conn, _In_ UINT8 opcode, _In_ UINT32 nsid,
-                      _In_ UINT32 cdw10, _In_ UINT32 cdw12,
+                      _In_ UINT64 cdw10_11, _In_ UINT32 cdw12,
                       _In_reads_bytes_opt_(inBytes) PVOID inData, _In_ ULONG inBytes,
                       _Out_writes_bytes_opt_(outBytes) PVOID outData, _In_ ULONG outBytes,
                       _Out_ UINT8* status)
 {
-    return NvtcpkCommandEx(conn, opcode, nsid, cdw10, cdw12, inData, inBytes,
+    return NvtcpkCommandEx(conn, opcode, nsid, cdw10_11, cdw12, inData, inBytes,
                            outData, outBytes, status, NULL);
 }
 

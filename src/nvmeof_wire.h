@@ -1374,7 +1374,7 @@ static inline void nvmeof_sgl_set_keyed(nvmeof_sgl* sgl, uint64_t addr, uint32_t
 // unnoticed until a real target answered six "invalid SGL subtype: 0x0" in a row and
 // refused CC.EN=1, after which every later command was answered "while CC.EN == 0".
 static inline void nvmeof_sgl_set_null(nvmeof_sgl* sgl) {
-    for (int i = 0; i < NVMEOF_SGL_DESC_SIZE; i++) sgl->raw[i] = 0;
+    for (unsigned i = 0; i < NVMEOF_SGL_DESC_SIZE; i++) sgl->raw[i] = 0;
     sgl->raw[15] = nvmeof_sgl_make_type_subtype(NVMEOF_SGL_TYPE_KEYED_DATA_BLOCK,
                                                 NVMEOF_SGL_SUBTYPE_ADDRESS);
 }

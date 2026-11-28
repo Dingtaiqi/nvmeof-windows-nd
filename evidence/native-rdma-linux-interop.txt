@@ -1,0 +1,11 @@
+7.0.0-43-generic
+link nh9197/1 state ACTIVE physical_state LINK_UP netdev eth0
+PASS cntlid=8 admin_depth=16 io_depth=16 NSID=1 4096x4096 keyed 64KiB FUA/flush/read/keepalive
+PASS cntlid=9 admin_depth=16 io_depth=16 NSID=1 4096x4096 keyed 64KiB FUA/flush/read/keepalive
+PASS cntlid=8 admin_depth=16 io_depth=16 NSID=1 4096x4096 keyed 64KiB FUA/flush/read/keepalive
+PASS cntlid=8 admin_depth=16 io_depth=16 NSID=1 4096x4096 keyed 64KiB FUA/flush/read/keepalive
+PASS cntlid=8 admin_depth=16 io_depth=16 NSID=1 4096x4096 keyed 64KiB FUA/flush/read/keepalive
+Target: 16 MiB backing image, byte offset 65536, 65536 bytes verified, all neighbors zero, SHA256=c22a4c76df875882b710c3460151c849d163918c2e26451754977b212c436499
+connecting to device: nvme0
+Independent Linux kernel reconnect/read SHA256=c22a4c76df875882b710c3460151c849d163918c2e26451754977b212c436499
+NQN:nqn.2026-11.test:native-ndk-9197 disconnected 1 controller(s)

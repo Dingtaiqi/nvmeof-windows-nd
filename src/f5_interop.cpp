@@ -43,6 +43,7 @@
 #include "nvmeof_wire.h"
 #include "nvmeof_config.h"
 #include "nvmeof_rdma.h"
+#include <winioctl.h>
 #include "nvmeof_auth.h"
 #include "nvmeof_dhchap.h"
 // The iSCSI target: what lets a REAL disk (any size, no local copy) appear in
@@ -314,27 +315,49 @@ static const char* g_iscsiBind = "127.0.0.1";
 static char g_foreignSerial[24] = "unknown";
 static char g_foreignModel[48] = "NVMe-oF namespace";
 static HANDLE      g_nsHandle = INVALID_HANDLE_VALUE;
-static uint32_t    g_nsBlocks = (uint32_t)(kNsBytes / kBlockSize);
+static uint64_t g_nsBlocks = kNsBlocks;
+static bool g_streamFile = false;
+static const size_t kFileSlotBytes = 128u * 1024;
+static_assert(kFileSlotBytes * kMaxIoQueues * kCapSlots <= kNsBytes, "file I/O slots must fit in the MR");
 static uint64_t    g_nsFlushes = 0;
+static uint8_t g_fileUuid[16];
+static bool g_hasFileUuid = false;
+
+static bool nsFileIdentity(HANDLE file) {
+    FILE_ID_INFO info{};
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandleEx(file, FileIdInfo, &info, sizeof(info)) ||
+        !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) return false;
+    uint8_t identity[32], digest[32];
+    nvmeof_wr64(identity, info.VolumeSerialNumber);
+    memcpy(identity + 8, info.FileId.Identifier, 16);
+    nvmeof_wr64(identity + 24, basic.CreationTime.QuadPart);
+    if (!nvmeof_auth::hash(nvmeof_auth::HASH_SHA256, identity, sizeof(identity), digest)) return false;
+    memcpy(g_fileUuid, digest, 16);
+    g_fileUuid[6] = (g_fileUuid[6] & 15) | 0x80; // UUIDv8, application-defined layout
+    g_fileUuid[8] = (g_fileUuid[8] & 63) | 0x80;
+    return true;
+}
 
 // Open (or create) the backing file and fill the namespace region from it.
 //
-// The namespace is a SUPERSET of the file: the region is kNsBytes and the file may be
-// smaller, in which case only the file's blocks are exposed - the host must see the
-// geometry the backend really has, or it will write past the end of the file.
+// Small images use the existing cache. Larger images use registered per-slot
+// transfer buffers and the file supplies the namespace geometry.
 static bool nsFileOpen(Device& dev, const char* path) {
-    // FILE_SHARE_READ *and* FILE_SHARE_WRITE, deliberately: the namespace file is the
-    // thing a person wants to look at while the target is still serving it - "the host
-    // wrote those bytes, here they are" is only checkable from outside, and a handle
-    // that locks the file makes the check impossible without stopping the target.
-    // Nothing in this process depends on being the only writer.
-    g_nsHandle = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE,
+    // Observers can verify persisted data. A second writer could invalidate the cache.
+    g_nsHandle = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (g_nsHandle == INVALID_HANDLE_VALUE) {
         printf("  nsfile: cannot open '%s' (error %lu)\n", path, GetLastError());
         return false;
     }
+    FILE_STANDARD_INFO fileInfo{};
+    if (!GetFileInformationByHandleEx(g_nsHandle, FileStandardInfo, &fileInfo, sizeof(fileInfo)) ||
+        fileInfo.Directory || !fileInfo.NumberOfLinks) {
+        printf("  nsfile: expected a regular backing file\n");
+        return false;
+    }
+    g_hasFileUuid = nsFileIdentity(g_nsHandle);
     LARGE_INTEGER sz = {};
     if (!GetFileSizeEx(g_nsHandle, &sz)) {
         printf("  nsfile: cannot size '%s' (error %lu)\n", path, GetLastError());
@@ -351,11 +374,16 @@ static bool nsFileOpen(Device& dev, const char* path) {
         sz.QuadPart = (LONGLONG)kNsBytes;
         printf("  nsfile: created '%s' at %u bytes\n", path, (unsigned)kNsBytes);
     }
-    if (sz.QuadPart > (LONGLONG)kNsBytes) {
-        printf("  nsfile: '%s' is %llu bytes, larger than the %u-byte namespace region - "
-               "refusing rather than exposing a truncated disk\n",
-               path, (unsigned long long)sz.QuadPart, (unsigned)kNsBytes);
-        return false;
+    g_streamFile = sz.QuadPart > (LONGLONG)kNsBytes;
+    if (g_streamFile) {
+        if (sz.QuadPart % kBlockSize) {
+            printf("  nsfile: large images must contain whole sectors\n");
+            return false;
+        }
+        g_nsBlocks = (uint64_t)sz.QuadPart / kBlockSize;
+        printf("  nsfile: opened '%s', %llu sectors, %zu KiB transfer limit\n",
+               path, (unsigned long long)g_nsBlocks, kFileSlotBytes / 1024);
+        return true;
     }
     uint32_t blocks = (uint32_t)(sz.QuadPart / kBlockSize);
     if (blocks == 0) {
@@ -387,23 +415,48 @@ static bool nsFileOpen(Device& dev, const char* path) {
     return true;
 }
 
-// Write the namespace region back to the medium.  Called on every FLUSH and once at
-// the end of a target run.
+// The target dispatch loop serializes access to the synchronous file handle.
+static bool nsFileIo(uint64_t offset, uint8_t* data, DWORD bytes, bool writing) {
+    LARGE_INTEGER pos;
+    pos.QuadPart = offset;
+    DWORD done = 0;
+    if (!SetFilePointerEx(g_nsHandle, pos, nullptr, FILE_BEGIN)) return false;
+    BOOL ok = writing ? WriteFile(g_nsHandle, data, bytes, &done, nullptr)
+                      : ReadFile(g_nsHandle, data, bytes, &done, nullptr);
+    return ok && done == bytes;
+}
+
+static uint8_t* nsIoBuffer(Device& dev, uint64_t lba, int qi, int slot) {
+    size_t offset = g_streamFile ? ((size_t)qi * kCapSlots + slot) * kFileSlotBytes : (size_t)lba * kBlockSize;
+    return dev.region(kNsOff + offset);
+}
+
+static bool nsZero(Device& dev, uint64_t lba, uint32_t blocks, bool fua) {
+    if (!blocks) return true;
+    uint64_t offset = lba * kBlockSize, len = (uint64_t)blocks * kBlockSize;
+    if (g_streamFile) {
+        FILE_ZERO_DATA_INFORMATION range{};
+        range.FileOffset.QuadPart = offset;
+        range.BeyondFinalZero.QuadPart = offset + len;
+        DWORD returned;
+        if (!DeviceIoControl(g_nsHandle, FSCTL_SET_ZERO_DATA, &range, sizeof(range), nullptr, 0, &returned, nullptr))
+            return false;
+    } else {
+        uint8_t* data = dev.region(kNsOff + (size_t)offset);
+        memset(data, 0, (size_t)len);
+        if (fua && g_nsHandle != INVALID_HANDLE_VALUE && !nsFileIo(offset, data, (DWORD)len, true)) return false;
+    }
+    return !fua || g_nsHandle == INVALID_HANDLE_VALUE || FlushFileBuffers(g_nsHandle);
+}
+
 static bool nsFileFlush(Device& dev, bool report) {
     if (g_nsHandle == INVALID_HANDLE_VALUE) return true;
-    LARGE_INTEGER zero = {};
-    if (!SetFilePointerEx(g_nsHandle, zero, nullptr, FILE_BEGIN)) return false;
-    DWORD want = g_nsBlocks * kBlockSize, wrote = 0;
-    if (!WriteFile(g_nsHandle, dev.region(kNsOff), want, &wrote, nullptr) || wrote != want) {
-        printf("  nsfile: wrote %lu of %u bytes (error %lu)\n",
-               (unsigned long)wrote, (unsigned)want, GetLastError());
-        return false;
-    }
+    if (!g_streamFile && !nsFileIo(0, dev.region(kNsOff), (DWORD)(g_nsBlocks * kBlockSize), true)) return false;
     if (!FlushFileBuffers(g_nsHandle)) return false;
     g_nsFlushes++;
     if (report) {
-        printf("  nsfile: '%s' persisted (%u blocks, %llu flush(es) this run)\n",
-               g_nsFile, (unsigned)g_nsBlocks, (unsigned long long)g_nsFlushes);
+        printf("  nsfile: '%s' persisted (%llu blocks, %llu flush(es) this run)\n",
+               g_nsFile, (unsigned long long)g_nsBlocks, (unsigned long long)g_nsFlushes);
     }
     return true;
 }
@@ -2522,7 +2575,7 @@ static void fillIdentifyCtrl(uint8_t* id, const F5State& st) {
     // controller outright ("Mismatching cntlid: Connect %u vs Identify %u").
     // This field was missing here until the new assertion above caught it.
     nvmeof_wr16(id + NVMEOF_ID_CTRL_OFF_CNTLID, st.cntlid);
-    id[NVMEOF_ID_CTRL_OFF_MDTS] = 0;
+    id[NVMEOF_ID_CTRL_OFF_MDTS] = g_streamFile ? 5 : 0; // 128 KiB at MPSMIN=0
     id[NVMEOF_ID_CTRL_OFF_CNTRLTYPE] = NVMEOF_CTRLTYPE_IO;
     id[NVMEOF_ID_CTRL_OFF_SQES] = (uint8_t)((0x6 << 4) | 0x6);
     id[NVMEOF_ID_CTRL_OFF_CQES] = (uint8_t)((0x4 << 4) | 0x4);
@@ -3307,8 +3360,15 @@ static bool targetAdmin(Queue& q, Device& d, F5State& st, int slot) {
         } else if (cns == NVMEOF_ID_CNS_NS_DESC_LIST) {
             uint8_t* list = d.region(kIdOff);
             memset(list, 0, NVMEOF_IDENTIFY_SIZE);
-            list[0] = NVMEOF_NIDT_CSI; list[1] = NVMEOF_NIDT_CSI_LEN;
-            list[4] = NVMEOF_CSI_NVM;
+            uint8_t* desc = list;
+            if (g_hasFileUuid) {
+                desc[0] = NVMEOF_NIDT_UUID;
+                desc[1] = sizeof(g_fileUuid);
+                memcpy(desc + 4, g_fileUuid, sizeof(g_fileUuid));
+                desc += 4 + sizeof(g_fileUuid);
+            }
+            desc[0] = NVMEOF_NIDT_CSI; desc[1] = NVMEOF_NIDT_CSI_LEN;
+            desc[4] = NVMEOF_CSI_NVM;
             src = list;
         } else if (cns == NVMEOF_ID_CNS_CS_CTRL || cns == NVMEOF_ID_CNS_CS_NS) {
             // Command-set-specific Identify: zeroes are a legal answer and are
@@ -3544,8 +3604,8 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
         // cannot see until it reboots.
         if (g_nsHandle != INVALID_HANDLE_VALUE) {
             if (!nsFileFlush(d, false)) sc = NVMEOF_SC_INTERNAL;
-            else printf("  [io]    q%d FLUSH -> %u blocks written to %s\n", qi + 1,
-                        (unsigned)g_nsBlocks, g_nsFile);
+            else printf("  [io]    q%d FLUSH -> %llu blocks backed by %s\n", qi + 1,
+                        (unsigned long long)g_nsBlocks, g_nsFile);
         } else {
             printf("  [io]    q%d FLUSH (memory namespace: nothing to persist)\n", qi + 1);
         }
@@ -3577,9 +3637,9 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
                    sgl.len, sgl.invalidate ? " INVALIDATE" : "");
         }
         if (nsid != 1) { sc = NVMEOF_SC_INVALID_NS; }
-        else if (slba + blocks > g_nsBlocks) { sc = NVMEOF_SC_LBA_RANGE; }
+        else if (slba >= g_nsBlocks || blocks > g_nsBlocks - slba) { sc = NVMEOF_SC_LBA_RANGE; }
         else if (!sgl.present) { sc = NVMEOF_SC_SGL_INVALID_TYPE; }
-        else if (sgl.len < bytes) { sc = NVMEOF_SC_DATA_XFER_ERROR; }
+        else if (sgl.len < bytes || (g_streamFile && bytes > kFileSlotBytes)) { sc = NVMEOF_SC_DATA_XFER_ERROR; }
         else {
             // The Invalidate subtype is SERVED, not refused: a default Linux host
             // marks 0x4f on every read and write, and its completion path
@@ -3589,10 +3649,11 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
             // target does not wait for its own data movement, because waiting is
             // what stops it from taking the next capsule - and a host with eight
             // commands in flight sends the next capsule immediately.
-            uint8_t* ns = d.region(kNsOff + (size_t)slba * kBlockSize);
-            bool ok = (op == NVMEOF_OPC_WRITE)
+            uint8_t* ns = nsIoBuffer(d, slba, qi, slot);
+            bool ready = op != NVMEOF_OPC_READ || !g_streamFile || nsFileIo(slba * kBlockSize, ns, bytes, false);
+            bool ok = ready && ((op == NVMEOF_OPC_WRITE)
                           ? q.read(ns, bytes, sgl.addr, sgl.key, CTX_IO_DATA(qi, slot))
-                          : q.write(ns, bytes, sgl.addr, sgl.key, CTX_IO_DATA(qi, slot));
+                          : q.write(ns, bytes, sgl.addr, sgl.key, CTX_IO_DATA(qi, slot)));
             if (!ok) {
                 sc = NVMEOF_SC_DATA_XFER_ERROR;
             } else {
@@ -3637,12 +3698,11 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
                    sgl.len);
             sc = NVMEOF_SC_SGL_INVALID_DATA;
         }
-        else if (slba + blocks > g_nsBlocks) { sc = NVMEOF_SC_LBA_RANGE; }
+        else if (slba >= g_nsBlocks || blocks > g_nsBlocks - slba) { sc = NVMEOF_SC_LBA_RANGE; }
         else {
             uint32_t bytes = blocks * kBlockSize;
-            uint8_t* ns = d.region(kNsOff + (size_t)slba * kBlockSize);
-            memset(ns, 0, bytes);
-            st.bytesZeroed += bytes;
+            if (!nsZero(d, slba, blocks, (cdw12 & (1u << 30)) != 0)) sc = NVMEOF_SC_INTERNAL;
+            else st.bytesZeroed += bytes;
             st.zeroesCommands++;
             printf("        %u bytes zeroed at LBA %llu%s\n", bytes,
                    (unsigned long long)slba,
@@ -3704,12 +3764,12 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
                 for (uint32_t i = 0; i < nr; i++) {
                     const uint8_t* r = list + (size_t)i * NVMEOF_DSM_RANGE_SIZE;
                     uint32_t rattr  = nvmeof_rd32(r);
-                    uint32_t rblocks = nvmeof_rd32(r + 4) + 1;
+                    uint32_t rblocks = nvmeof_rd32(r + 4);
                     uint64_t rslba  = nvmeof_rd64(r + 8);
-                    if (rslba + rblocks > g_nsBlocks) {
-                        printf("        range %u (slba=%llu nlb=%u) is past the %u-block "
+                    if (rblocks && (rslba >= g_nsBlocks || rblocks > g_nsBlocks - rslba)) {
+                        printf("        range %u (slba=%llu nlb=%u) is past the %llu-block "
                                "namespace -> LBA_RANGE, nothing is changed\n",
-                               i, (unsigned long long)rslba, rblocks, (unsigned)g_nsBlocks);
+                               i, (unsigned long long)rslba, rblocks, (unsigned long long)g_nsBlocks);
                         sc = NVMEOF_SC_LBA_RANGE;
                         break;
                     }
@@ -3723,15 +3783,15 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
                 if (sc == NVMEOF_SC_SUCCESS && deallocate) {
                     for (uint32_t i = 0; i < nr; i++) {
                         const uint8_t* r = list + (size_t)i * NVMEOF_DSM_RANGE_SIZE;
-                        uint32_t rblocks = nvmeof_rd32(r + 4) + 1;
+                        uint32_t rblocks = nvmeof_rd32(r + 4);
                         uint64_t rslba  = nvmeof_rd64(r + 8);
-                        uint8_t* ns = d.region(kNsOff + (size_t)rslba * kBlockSize);
-                        memset(ns, 0, (size_t)rblocks * kBlockSize);
-                        st.bytesZeroed += rblocks * kBlockSize;
+                        if (!nsZero(d, rslba, rblocks, false)) { sc = NVMEOF_SC_INTERNAL; break; }
+                        st.bytesZeroed += (uint64_t)rblocks * kBlockSize;
                     }
-                    st.dsmCommands++;
-                    printf("        %u range(s) deallocated (zeroed, which is what a "
-                           "deallocated block has to read as)\n", nr);
+                    if (sc == NVMEOF_SC_SUCCESS) {
+                        st.dsmCommands++;
+                        printf("        %u range(s) deallocated\n", nr);
+                    }
                 } else if (sc == NVMEOF_SC_SUCCESS) {
                     st.dsmCommands++;
                     printf("        no AD bit in CDW11: the ranges are attributes only, "
@@ -3782,7 +3842,14 @@ static bool targetIoComplete(Queue& q, Device& d, F5State& st, int qi, int slot,
         printf("  [io]    q%d slot %d data transfer %s\n", qi + 1, slot, ndStr(status, b, sizeof(b)));
         sc = NVMEOF_SC_DATA_XFER_ERROR;
     }
-    buildCompletion(d.region(respOff), st.io[qi][slot].cid, 0, 0, sct, sc);
+    const auto& io = st.io[qi][slot];
+    if (sc == NVMEOF_SC_SUCCESS && io.isWrite && g_nsHandle != INVALID_HANDLE_VALUE) {
+        bool fua = (nvmeof_rd32(d.region(capOff) + 48) & (1u << 30)) != 0;
+        if ((g_streamFile || fua) && !nsFileIo(io.slba * kBlockSize, nsIoBuffer(d, io.slba, qi, slot), io.bytes, true))
+            sc = NVMEOF_SC_INTERNAL;
+        else if (fua && !FlushFileBuffers(g_nsHandle)) sc = NVMEOF_SC_INTERNAL;
+    }
+    buildCompletion(d.region(respOff), io.cid, 0, 0, sct, sc);
     st.io[qi][slot].used = false;
     if (g_nvmeTiming) {
         printf("    [nvme] target got capsule qpc=%lld, %s %u B: %lld us from capsule to answer\n",
@@ -3814,6 +3881,20 @@ static bool targetIoComplete(Queue& q, Device& d, F5State& st, int qi, int slot,
                nowUs());
     }
     return sent;
+}
+
+static HRESULT acceptTargetQueue(Queue& queue, const nvmeof_rdma_accept_pd& reply) {
+    ULONG inbound = 0, outbound = 0;
+    HRESULT hr = queue.conn->GetReadLimits(&inbound, &outbound);
+    if (FAILED(hr)) {
+        printf("  [conn] GetReadLimits before Accept failed: 0x%08X\n", (unsigned)hr);
+        return hr;
+    }
+    printf("  [conn] requested RDMA Read limits: inbound=%lu outbound=%lu\n", inbound, outbound);
+    hr = queue.conn->Accept(queue.qp, (inbound < kReadLimit) ? inbound : kReadLimit,
+                            (outbound < kReadLimit) ? outbound : kReadLimit,
+                            &reply, sizeof(reply), &queue.ov);
+    return hr == ND_PENDING ? queue.waitOverlapped(queue.conn, kWaitMs) : hr;
 }
 
 static int runTarget(const char* ip, uint16_t port, int maxControllers) {
@@ -4016,10 +4097,9 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
             printf("  [conn] %zu admin capsule receives armed\n", kCapSlots);
             nvmeof_rdma_accept_pd acc = {};
             acc.recfmt = 0; acc.crqsize = kSqDepth;
-            hr = admin.conn->Accept(admin.qp, kReadLimit, kReadLimit, &acc, sizeof(acc), &admin.ov);
-            if (hr == ND_PENDING) hr = admin.waitOverlapped(admin.conn, kWaitMs);
+            hr = acceptTargetQueue(admin, acc);
             if (!ndOk(hr)) {
-                printf("admin Accept failed\n");
+                printf("admin Accept failed: 0x%08X\n", (unsigned)hr);
                 admin.destroy();
                 for (uint16_t i = 0; i < kMaxIoQueues; i++) io[i].destroy();
                 return 1;
@@ -4122,8 +4202,7 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
                 // crqsize) for every queue it creates, not just the admin queue.
                 nvmeof_rdma_accept_pd ioAcc = {};
                 ioAcc.recfmt = 0; ioAcc.crqsize = kSqDepth;
-                h2 = nq.conn->Accept(nq.qp, kReadLimit, kReadLimit, &ioAcc, sizeof(ioAcc), &nq.ov);
-                if (h2 == ND_PENDING) h2 = nq.waitOverlapped(nq.conn, kWaitMs);
+                h2 = acceptTargetQueue(nq, ioAcc);
             }
             if (ndOk(h2)) {
                 ioConnected[qi] = true;
@@ -4392,9 +4471,15 @@ static void WINAPI svcMain(DWORD, LPSTR*) {
 }
 
 #include "f5_simconnect.h"
+#include "f5_simpeer.h"
 
 int main(int argc, char** argv) {
     g_startTick = GetTickCount64();
+    if (argc > 1 && strcmp(argv[1], "-simpeer") == 0) {
+        if (argc == 4) return f5sim::servePeer(argv[2], argv[3]);
+        fprintf(stderr, "Usage: %s -simpeer <loopback-port> <test-image>\n", argv[0]);
+        return 2;
+    }
     if (argc == 2 && strcmp(argv[1], "-simconnect") == 0) return f5sim::run();
     // -checkconfig <path>: validate a config file and stop.  Handled HERE, before the mode
     // is looked at, because it is a mode-less diagnostic: the option parser rejects anything

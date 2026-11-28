@@ -1,6 +1,8 @@
 # 内核 NVMe-oF 状态与调试记录（ND 阶段 → NVMe/TCP 阶段）
 
-> **先看当前状态**：[NVMe/TCP 阶段（2026-10-18 → 10-21）](#nvme-tcp-阶段2026-10-18--10-21-重写版)。
+> **2026-11-29 更新。** 当前支持范围见[项目首页](README.zh-CN.md)，两份真机报告分别记录了 [RDMA 磁盘挂载](evidence/native-rdma-connectx3-2026-11-29.md)和 [TCP 驱动升级](evidence/windows-tcp-upgrade-2026-11-29.md)。
+>
+> **10 月阶段总结**：[NVMe/TCP 阶段（2026-10-18 → 10-21）](#nvmetcp-阶段2026-10-18--10-21-重写版)。
 > 本文件上半部分（直到 `2026-10-18 09:2x`）是 ND/RDMA 阶段的历史记录，保留原样；
 > 下半部分是 NVMe/TCP 阶段的总结（原先被编码损坏的追加记录已重写）。
 > 日常验收：`tools/verify_after_reboot.ps1`；驱动/目标哈希见下表。

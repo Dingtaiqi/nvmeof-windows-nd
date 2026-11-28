@@ -1,0 +1,20 @@
+Guest on final build
+Windows NVMETCP-WIN, scratch serial NDVMEOF0000000000001, size 2199056809984, ID NVMeoFND340960C647AC8617A4486D23554A488E
+WRITE(16) FUA and READ(16) at LBA 0x100000800, 131072 bytes, SHA256 EDE3E1C62CBFD27BBE47AD56E85C6B50E554ECB2BB6D6E1D3FCA30CE8ED2289B
+NTFS S:\peer.bin partition offset 2199027449856, size 25165824, SHA256 EDE3E1C62CBFD27BBE47AD56E85C6B50E554ECB2BB6D6E1D3FCA30CE8ED2289B
+
+Same-size replacement on target
+Windows peer session: connects=1 reads=0 bytes writes=0 bytes flushes=0
+Guest reconnect status: 0xC0000012 (STATUS_WRONG_VOLUME)
+
+Original file restored
+Reconnected 1 time(s), status 0, same UniqueId NVMeoFND340960C647AC8617A4486D23554A488E, NTFS S:\peer.bin SHA256 EDE3E1C62CBFD27BBE47AD56E85C6B50E554ECB2BB6D6E1D3FCA30CE8ED2289B
+TraceNdkPrepare   : 0
+TraceNdkCm        : 0
+TraceNdkAdminOpen : 0
+TraceNdkIoOpen    : 0
+TraceIdentifyNs   : 0
+TraceEngineAttach : 0
+
+Target file checks
+Target verified GPT partition at 2199027449856 bytes, NTFS size 25165824. Independent NTFS extraction of peer.bin: 131072 bytes, SHA256 ede3e1c62cbfd27bbe47ad56e85c6b50e554ecb2bb6d6e1d3fca30ce8ed2289b. Raw FUA checksum matches and adjacent sectors are zero.
