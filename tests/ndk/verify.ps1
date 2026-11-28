@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 # Run in an isolated VM after installing the provider fixture. Uses its RAW RAM disk.
 param(
     [Parameter(Mandatory)][string]$ScsiHelper,
