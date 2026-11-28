@@ -20,7 +20,7 @@
 param(
     [string[]] $Toolsets = @(),
     [switch]   $AllToolsets,
-    [ValidateSet('wire', 'tcp')]
+    [ValidateSet('wire', 'tcp', 'ndk')]
     [string] $Suite = 'wire'
 )
 $ErrorActionPreference = "Continue"

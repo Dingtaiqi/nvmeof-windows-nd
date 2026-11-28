@@ -23,14 +23,12 @@
  *     (0xFF).  On success it is the completion's status code: 0 = success.
  *   - NvtcpClose is idempotent: a second call finds nothing and returns success.
  *     It refuses (STATUS_DEVICE_BUSY) while a command is in flight on that
- *     connection.  It never waits forever.
+ *     connection.
  *   - On unload, close every connection BEFORE releasing the provider NPI: a
  *     socket whose provider has gone is a socket that cannot be closed.
  *
- * An IRP still owned by WSK after a timeout poisons the connection. The driver
- * retains the connection because the timed-out WSK request still owns its IRP,
- * and wsk.h forbids closing a socket while a WSK call has not returned control.
- * NvtcpClose on a poisoned connection returns success and releases nothing.
+ * Pending transfers are canceled on deadline. Completion must return ownership
+ * of the IRP before the caller can free its buffers or unload the driver.
  */
 
 #ifndef NVMEOF_TCPK_H
@@ -94,7 +92,7 @@ NTSTATUS NvtcpClose(_In_ PVOID conn);
 /* One NVMe command. inData/outData may be NULL and must not both be given.
  * Fills *status with the NVMe status code (0 = success). */
 NTSTATUS NvtcpCommand(_In_ PVOID conn, _In_ UINT8 opcode, _In_ UINT32 nsid,
-                      _In_ UINT32 cdw10, _In_ UINT32 cdw12,
+                      _In_ UINT64 cdw10_11, _In_ UINT32 cdw12,
                       _In_reads_bytes_opt_(inBytes) PVOID inData, _In_ ULONG inBytes,
                       _Out_writes_bytes_opt_(outBytes) PVOID outData, _In_ ULONG outBytes,
                       _Out_ UINT8* status);
@@ -118,7 +116,7 @@ NTSTATUS NvtcpIdentify(_In_ PVOID conn, _In_ UINT8 cns, _In_ UINT32 nsid,
 typedef struct _NVTCPK_CMD {
     UINT8   opcode;
     UINT32  nsid;
-    UINT32  cdw10;
+    UINT64  cdw10_11;
     UINT32  cdw12;
     PVOID   inData;
     ULONG   inBytes;

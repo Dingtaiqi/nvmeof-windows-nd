@@ -90,6 +90,13 @@ jobs:
             "$digest  $($_.Name)"
           } | Set-Content -LiteralPath (Join-Path $artifact.FullName 'SHA256SUMS') -Encoding ascii
 
+          $env:ND_D2_OUT = Join-Path $env:RUNNER_TEMP 'rdma-sim-build'
+          & .\src\driver\build_d2.cmd --rdma-sim --unsigned --optimized
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:ND_K_OUT = Join-Path $env:RUNNER_TEMP 'ndk-probe-build'
+          & .\src\driver\build_k.cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload the unsigned miniport
         uses: actions/upload-artifact@v7
         with:
@@ -157,6 +164,10 @@ jobs:
         run: |
           & ./src/run_wire.ps1 -Suite tcp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate NDK completion handling in C and C++
+        shell: pwsh
+        run: ./src/run_wire.ps1 -Suite ndk
 
       # Run a suite, print everything it said, and on failure turn the tail of the
       # output into annotations - see the header for why annotations and not just the

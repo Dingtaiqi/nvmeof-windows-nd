@@ -8,7 +8,7 @@ This project implements a Windows StorPort initiator for NVMe/TCP and a user-mod
 
 | Windows path | What has been verified |
 |---|---|
-| NVMe/TCP · native StorPort miniport (`nvmeofnd2.sys`) | A test-signed x64 build connected to stock Linux `nvmet-tcp`. Windows mounted the remote namespace as NTFS `W:`, wrote and flushed a 32 MiB file, and Linux independently verified its SHA-256. After an ordinary reboot the test VM reported Code 10. Re-enabling the adapter once networking was ready restored the drive letter and file. [Drive mapping](evidence/nvmerdma-and-volume-2026-11-28.md) |
+| NVMe/TCP · native StorPort miniport (`nvmeofnd2.sys`) | Windows Server 2025 mapped a 2 TiB + 32 MiB Linux namespace and restored its NTFS drive letter after reboot. Windows and Linux verified the same file on a partition above 2 TiB. Tests also covered delayed target startup and six adapter disable/enable cycles. [Kernel validation](evidence/windows-kernel-parity-2026-11-29.md) |
 | NVMe/RDMA · user-mode NetworkDirect (F5) | Hardware interop was recorded in both directions with a Linux peer. Through the iSCSI bridge, the Windows built-in iSCSI initiator mounted a 1 TB Linux SSD read-only. [Interop runbook](INTEROP_F5.md) · [Disk evidence](EVIDENCE-1TB.md) |
 | NVMe/RDMA · StorPort simulator (`nvmeofrdsim.sys`) | A Windows Server 2025 guest mounted a 48 MiB RAM namespace. Tests verified NTFS I/O, Flush, FUA, partial completions and recovery after simulated faults. The endpoint runs in guest kernel memory. Native StorPort I/O through an RDMA NIC to a remote Linux namespace remains unverified. [Test procedure and results](evidence/rdma-storport-sim.md) |
 

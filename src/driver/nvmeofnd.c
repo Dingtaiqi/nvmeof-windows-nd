@@ -27,17 +27,8 @@
 //  TRANSPORT FROM HwStartIo.  The chosen shape is:
 //
 //    HwFindAdapter  PASSIVE  declares the adapter shape (unchanged from D1.1)
-//    HwInitialize   PASSIVE  WskCaptureProviderNPI (bounded), NvtcpOpen,
-//                            NvtcpIdentify CNS=1 then CNS=0, then starts ONE
-//                            PASSIVE system thread.  Because this is already
-//                            PASSIVE_LEVEL, the connection is open BEFORE the
-//                            LUN is announced, so Windows' first READ CAPACITY
-//                            already sees the real remote geometry.  (The other
-//                            allowed shape - open from a worker and fail I/O
-//                            until it is up - was rejected: Windows probes
-//                            READ CAPACITY immediately after the bus change
-//                            notification, and a "not ready yet" answer there
-//                            risks the disk being recorded as zero-sized.)
+//    HwInitialize   PASSIVE  starts discovery. The remote LUN is published
+//                            only after Identify has returned its geometry.
 //    HwStartIo      DISPATCH enqueues the SRB into a fixed 64-slot in-driver
 //                            queue and returns TRUE without completing it.
 //    worker         PASSIVE  dequeues one SRB at a time, runs the SCSI command
@@ -51,28 +42,16 @@
 //  rather than corrupting its shared capsule buffer.
 //
 //  ---------------------------------------------------------------------------
-//  THE OTHER CONSTRAINT: THIS DRIVER IS LOADED ONCE AND NEVER UNLOADED
-//  ---------------------------------------------------------------------------
-//  driver:
-//    - There is NO DriverUnload routine and none is added.  StorPort owns the
-//      unload path; nothing here needs to run at unload.
-//    - The engine (queue, event, spinlock, connection, identify buffer) lives in
-//      non-paged pool and is deliberately NEVER freed, so no code path can ever
-//      touch freed memory after the adapter goes away.  The worker thread parks
-//      on its own event and touches nothing else while idle.
-//    - DriverEntry's failure paths DO clean up (WskDeregister), because
-//      DriverEntry runs in a normal system-thread context and never at unload.
-//    - ScsiStopAdapter is NOT claimed in the supported-control-types list, so
-//      StorPort never calls back into this driver while tearing the adapter
-//      down.  Nothing to wedge, nothing to free twice.
+//  HwFreeAdapterResources runs at PASSIVE_LEVEL after Storport stops issuing
+//  requests. It joins each worker before releasing its queue and transport.
 //
-//  Logging is incremental and goes to HKLM\Software\NVMeoFProbe exactly like
+////  Logging is incremental and goes to HKLM\Software\NVMeoFProbe exactly like
 //  every other probe in this project, so a crash still leaves the trail on disk.
 //  Registry I/O is PASSIVE_LEVEL only; every call site is guarded by an IRQL
 //  check so it can never be attempted at DISPATCH_LEVEL.
 // ===========================================================================
 
-#include <ntddk.h>
+#include <ntifs.h>
 #include <storport.h>
 #include <stdarg.h>
 #include <ip2string.h>
@@ -94,6 +73,8 @@
 #define NVMEOFND_OPC_READ10           0x28
 #define NVMEOFND_OPC_WRITE10          0x2A
 #define NVMEOFND_OPC_SYNC_CACHE10     0x35
+#define NVMEOFND_OPC_READ12           0xA8
+#define NVMEOFND_OPC_WRITE12          0xAA
 #define NVMEOFND_OPC_READ16           0x88
 #define NVMEOFND_OPC_WRITE16          0x8A
 #define NVMEOFND_OPC_READ6            0x08
@@ -344,9 +325,6 @@ static VOID NvmeofndTrace(PCWSTR name, ULONG value)
 // ---------------------------------------------------------------------------
 //  The engine: everything the worker thread and HwStartIo share.
 //
-//  Allocated from non-paged pool ONCE and never freed.  That is the whole point
-//  of the design: whatever happens to the adapter (stop, restart, surprise
-//  removal), the worker can never find itself standing on freed memory.
 // ---------------------------------------------------------------------------
 #ifdef NVMEOFND_RDMA_SIM
 #include "nvmeof_rdma_simk.h"
@@ -379,8 +357,15 @@ typedef struct _NVMEOFND_ENGINE {
     ULONG           Head;
     ULONG           Tail;
     ULONG           Count;
-    volatile LONG   Stop;         // never set in practice; checked by the worker
-    BOOLEAN         ThreadStarted;
+    volatile LONG   Stop;
+    HANDLE          Threads[8];   // kernel handles, signaled only after thread exit
+#ifndef NVMEOFND_RDMA_SIM
+    WSK_REGISTRATION Registration;
+    WSK_CLIENT_NPI   Client;
+    WSK_PROVIDER_NPI Provider;
+    BOOLEAN          Registered;
+    BOOLEAN          Captured;
+#endif
     ULONG           Queues;       // connections/worker threads actually open (1..MAX)
     ULONG           PipeDepth;    // SRBs batched per wake (nvmeofnd_pipelinedepth, live)
     ULONG           BatchPeak;
@@ -400,7 +385,7 @@ typedef struct _NVMEOFND_ENGINE {
     CHAR            ControllerSerial[20];
     ULONG           MaxIoBytes;   // controller MDTS, capped at the miniport limit
     PVOID           IdBuf;        // 4096-byte non-paged Identify buffer
-    ULONG           Blocks;       // NSZE from Identify CNS=0
+    ULONGLONG       Blocks;       // NSZE from Identify CNS=0
     ULONG           BlockBytes;
     ULONG           ChunkBytes;   // bytes per NVMe READ/WRITE (nvmeofnd_chunkkb, live)
     ULONG           ChunkCheckedAt; // ms of the last live re-read of the knob
@@ -411,8 +396,12 @@ typedef struct _NVMEOFND_ENGINE {
 } NVMEOFND_ENGINE, *PNVMEOFND_ENGINE;
 
 typedef struct _NVMEOFND_EXTENSION {
-    PNVMEOFND_ENGINE Eng;              // never freed; NULL only if bring-up failed
-    ULONG   Blocks;
+    PNVMEOFND_ENGINE Eng;              // owned by this virtual adapter
+#ifndef NVMEOFND_RDMA_SIM
+    HANDLE  DiscoveryThread;
+    KEVENT  DiscoveryStop;
+#endif
+    ULONGLONG   Blocks;
     ULONG   BlockBytes;
     BOOLEAN Ready;
     BOOLEAN QueueDepthConfigured;
@@ -432,21 +421,14 @@ typedef struct _NVMEOFND_EXTENSION {
 } NVMEOFND_EXTENSION, *PNVMEOFND_EXTENSION;
 
 // ---------------------------------------------------------------------------
-//  Globals.  WSK registration belongs to the driver's lifetime, so it is taken
-//  in DriverEntry and released only if DriverEntry fails: WskDeregister on a
-//  registration that never succeeded is illegal, and a registration that is
-//  still live when the image unloads is a callback into freed code.
-// ---------------------------------------------------------------------------
-static WSK_REGISTRATION    g_registration;
-static WSK_CLIENT_NPI      g_wskClient;
-static WSK_CLIENT_DISPATCH g_wskDispatch;
-static WSK_PROVIDER_NPI    g_wskProvider;
-static BOOLEAN             g_registered = FALSE;
-static BOOLEAN             g_npiCaptured = FALSE;
-static PNVMEOFND_ENGINE    g_engine = NULL;
-
+#ifndef NVMEOFND_RDMA_SIM
+static const WSK_CLIENT_DISPATCH g_wskDispatch = {MAKE_WSK_VERSION(1, 0), 0, NULL};
+#else
+static PVOID volatile g_simOwner;
+#endif
+static HW_FREE_ADAPTER_RESOURCES NvmeofndFreeAdapter;
 static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb, PVOID Conn);
-static NTSTATUS NvmeofndEngineAttach(PNVMEOFND_EXTENSION Ext);
+static VOID NvmeofndReleaseEngine(PNVMEOFND_ENGINE eng);
 
 // ---------------------------------------------------------------------------
 //  Inquiry data: what a disk driver must answer before anything else works.
@@ -570,7 +552,7 @@ static VOID NvmeofndRefreshChunk(PNVMEOFND_ENGINE Eng)
     }
 }
 
-static NTSTATUS NvmeofndTransportRw(PNVMEOFND_ENGINE Eng, PVOID Conn, BOOLEAN IsRead, ULONG Lba,
+static NTSTATUS NvmeofndTransportRw(PNVMEOFND_ENGINE Eng, PVOID Conn, BOOLEAN IsRead, ULONGLONG Lba,
                                     PUCHAR Buf, ULONG Bytes, ULONG Flags, UCHAR* NvmeStatus,
                                     ULONG* Done)
 {
@@ -748,31 +730,34 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, BOOLEAN Reopening)
         st = NvmeofndReadTarget(&target, &standard);
         if (!NT_SUCCESS(st)) return st;
     }
-    if (!g_registered) {
-        NvmeofndLogF("!! WskRegister never succeeded in DriverEntry; cannot open a connection");
-        return STATUS_INVALID_DEVICE_STATE;
+    if (!Eng->Registered) {
+        Eng->Client.Dispatch = &g_wskDispatch;
+        st = WskRegister(&Eng->Client, &Eng->Registration);
+        NvmeofndTrace(L"TraceWskRegister", (ULONG)st);
+        if (!NT_SUCCESS(st)) return st;
+        Eng->Registered = TRUE;
     }
 
-    if (!g_npiCaptured) {
-        st = WskCaptureProviderNPI(&g_registration, NVMEOFND_CAPTURE_WAIT_MS, &g_wskProvider);
+    if (!Eng->Captured) {
+        st = WskCaptureProviderNPI(&Eng->Registration, NVMEOFND_CAPTURE_WAIT_MS, &Eng->Provider);
         NvmeofndTrace(L"TraceWskCapture", (ULONG)st);
         NvmeofndLogF("WskCaptureProviderNPI(wait %u ms) = 0x%08X dispatch=%p client=%p",
                      (unsigned)NVMEOFND_CAPTURE_WAIT_MS, (unsigned)st,
-                     (PVOID)g_wskProvider.Dispatch, g_wskProvider.Client);
+                     (PVOID)Eng->Provider.Dispatch, Eng->Provider.Client);
         NvmeofndLogFlush();
         if (!NT_SUCCESS(st)) {
             return st;
         }
-        g_npiCaptured = TRUE;
+        Eng->Captured = TRUE;
     } else {
         NvmeofndLogF("WSK provider NPI already captured (adapter restart): reusing it");
     }
 
     if (standard) {
-        st = NvtcpOpenStandard(&g_registration, &g_wskProvider, &target, 0,
+        st = NvtcpOpenStandard(&Eng->Registration, &Eng->Provider, &target, 0,
                                 &controllerId, 0, &conn);
     } else {
-        st = NvtcpOpen(&g_registration, &g_wskProvider, NVMEOFND_TARGET_IPV4,
+        st = NvtcpOpen(&Eng->Registration, &Eng->Provider, NVMEOFND_TARGET_IPV4,
                        (USHORT)NVMEOFND_TARGET_PORT, &conn);
     }
 #endif
@@ -850,12 +835,9 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, BOOLEAN Reopening)
                  nsze, nlbaf, flbas, lbaf0);
     NvmeofndLogFlush();
 
-    if (nsze == 0 || nsze > 0xFFFFFFFFull) {
-        // Zero blocks is an empty namespace; more than 4 Gi blocks cannot be
-        // addressed because the transport hardcodes CDW11 (SLBA[63:32]) to zero.
-        NvmeofndLogF("!! NSZE=%llu is unusable (must be 1..0xFFFFFFFF)", nsze);
-        NvmeofndLogFlush();
-        st = STATUS_INVALID_DEVICE_STATE;
+    // The private loopback target only implements the low SLBA dword.
+    if (nsze == 0 || (!standard && nsze > MAXULONG)) {
+        st = STATUS_NOT_SUPPORTED;
         goto fail;
     }
 
@@ -869,6 +851,11 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, BOOLEAN Reopening)
             goto fail;
         }
         blockBytes = 1u << lbads;
+        // Windows reports disk length in signed 64-bit bytes.
+        if (nsze > (ULONGLONG)MAXLONGLONG / blockBytes) {
+            st = STATUS_NOT_SUPPORTED;
+            goto fail;
+        }
         RtlCopyMemory(identity.NguidAndEui64, (const UCHAR*)Eng->IdBuf + NVMEOF_ID_NS_OFF_NGUID,
                       sizeof(identity.NguidAndEui64));
         st = NvmeofndIdentify(conn, NVMEOF_ID_CNS_NS_DESC_LIST, NVMEOFND_NSID, Eng->IdBuf);
@@ -891,7 +878,7 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, BOOLEAN Reopening)
 #ifdef NVMEOFND_RDMA_SIM
         st = RdSimOpen(1, &controllerId, &Eng->Conn[0]);
 #else
-        st = NvtcpOpenStandard(&g_registration, &g_wskProvider, &target, 1,
+        st = NvtcpOpenStandard(&Eng->Registration, &Eng->Provider, &target, 1,
                                 &controllerId, inlineLimit, &Eng->Conn[0]);
 #endif
         if (!NT_SUCCESS(st)) goto fail;
@@ -903,7 +890,7 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, BOOLEAN Reopening)
     } else {
         Eng->Conn[0] = conn;
     }
-    Eng->Blocks     = (ULONG)nsze;
+    Eng->Blocks     = nsze;
     Eng->BlockBytes = blockBytes;
     Eng->Standard   = standard;
     return STATUS_SUCCESS;
@@ -967,6 +954,44 @@ static VOID NvmeofndRefreshDepth(PNVMEOFND_ENGINE Eng)
     }
 }
 
+static ULONG NvmeofndBe32(const UCHAR* p)
+{
+    return ((ULONG)p[0] << 24) | ((ULONG)p[1] << 16) | ((ULONG)p[2] << 8) | p[3];
+}
+
+static BOOLEAN NvmeofndDecodeRw(PSCSI_REQUEST_BLOCK srb, ULONGLONG* lba, ULONG* blocks)
+{
+    const UCHAR* cdb = srb->Cdb;
+    switch (cdb[0]) {
+    case NVMEOFND_OPC_READ6:
+    case NVMEOFND_OPC_WRITE6:
+        if (srb->CdbLength < 6) return FALSE;
+        *lba = ((ULONG)(cdb[1] & 31) << 16) | ((ULONG)cdb[2] << 8) | cdb[3];
+        *blocks = cdb[4] ? cdb[4] : 256u;
+        return TRUE;
+    case NVMEOFND_OPC_READ10:
+    case NVMEOFND_OPC_WRITE10:
+        if (srb->CdbLength < 10) return FALSE;
+        *lba = NvmeofndBe32(cdb + 2);
+        *blocks = ((ULONG)cdb[7] << 8) | cdb[8];
+        return TRUE;
+    case NVMEOFND_OPC_READ12:
+    case NVMEOFND_OPC_WRITE12:
+        if (srb->CdbLength < 12) return FALSE;
+        *lba = NvmeofndBe32(cdb + 2);
+        *blocks = NvmeofndBe32(cdb + 6);
+        return TRUE;
+    case NVMEOFND_OPC_READ16:
+    case NVMEOFND_OPC_WRITE16:
+        if (srb->CdbLength < 16) return FALSE;
+        *lba = ((ULONGLONG)NvmeofndBe32(cdb + 2) << 32) | NvmeofndBe32(cdb + 6);
+        *blocks = NvmeofndBe32(cdb + 10);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
 // A READ/WRITE SRB that fits in ONE NVMe command at the current chunk size can go
 // into a batch.  The parsing deliberately matches ProcessOne: same CDB forms,
 // same range check, same whole-block rounding; anything that does not fit is left
@@ -978,45 +1003,20 @@ static BOOLEAN NvmeofndPrepareRw(PNVMEOFND_ENGINE Eng, PVOID Ext, PSCSI_REQUEST_
     UCHAR* cdb = Srb->Cdb;
     UCHAR op = cdb[0];
     BOOLEAN isRead;
-    ULONG lba = 0, blocks = 0, bytes;
-    ULONGLONG lba64 = 0;
+    ULONG blocks, bytes;
+    ULONGLONG lba;
     PVOID buffer = NULL;
 
     if (Srb->Function != SRB_FUNCTION_EXECUTE_SCSI || Srb->CdbLength < 6) return FALSE;
     if (Eng->Standard && (Srb->SrbFlags & SRB_FLAGS_QUEUE_ACTION_ENABLE) != 0 &&
         Srb->QueueAction == SRB_ORDERED_QUEUE_TAG_REQUEST) return FALSE;
-    switch (op) {
-    case NVMEOFND_OPC_READ6:
-    case NVMEOFND_OPC_WRITE6:
-    case NVMEOFND_OPC_READ10:
-    case NVMEOFND_OPC_WRITE10:
-    case NVMEOFND_OPC_READ16:
-    case NVMEOFND_OPC_WRITE16:
-        break;
-    default:
-        return FALSE;
-    }
-    isRead = (op == NVMEOFND_OPC_READ6 || op == NVMEOFND_OPC_READ10 ||
-              op == NVMEOFND_OPC_READ16);
-    if (op == NVMEOFND_OPC_READ6 || op == NVMEOFND_OPC_WRITE6) {
-        lba    = ((ULONG)(cdb[1] & 0x1F) << 16) | ((ULONG)cdb[2] << 8) | cdb[3];
-        blocks = (cdb[4] == 0) ? 256u : (ULONG)cdb[4];
-    } else if (op == NVMEOFND_OPC_READ10 || op == NVMEOFND_OPC_WRITE10) {
-        lba    = ((ULONG)cdb[2] << 24) | ((ULONG)cdb[3] << 16) | ((ULONG)cdb[4] << 8) | cdb[5];
-        blocks = ((ULONG)cdb[7] << 8) | cdb[8];
-    } else {
-        lba64  = ((ULONGLONG)cdb[2] << 56) | ((ULONGLONG)cdb[3] << 48) |
-                 ((ULONGLONG)cdb[4] << 40) | ((ULONGLONG)cdb[5] << 32) |
-                 ((ULONGLONG)cdb[6] << 24) | ((ULONGLONG)cdb[7] << 16) |
-                 ((ULONGLONG)cdb[8] << 8)  | (ULONGLONG)cdb[9];
-        blocks = ((ULONG)cdb[10] << 24) | ((ULONG)cdb[11] << 16) |
-                 ((ULONG)cdb[12] << 8)  | (ULONG)cdb[13];
-        lba    = (lba64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (ULONG)lba64;
-    }
+    if (!NvmeofndDecodeRw(Srb, &lba, &blocks)) return FALSE;
+    isRead = op == NVMEOFND_OPC_READ6 || op == NVMEOFND_OPC_READ10 ||
+             op == NVMEOFND_OPC_READ12 || op == NVMEOFND_OPC_READ16;
     if (blocks == 0) {
         return FALSE;
     }
-    if (lba64 > 0xFFFFFFFFull || lba >= ext->Blocks || blocks > (ext->Blocks - lba)) {
+    if (lba >= ext->Blocks || blocks > (ext->Blocks - lba)) {
         return FALSE;                       // out of range: let ProcessOne reject it
     }
     blocks = min(blocks, Srb->DataTransferLength / ext->BlockBytes);
@@ -1031,7 +1031,7 @@ static BOOLEAN NvmeofndPrepareRw(PNVMEOFND_ENGINE Eng, PVOID Ext, PSCSI_REQUEST_
     RtlZeroMemory(Cmd, sizeof(*Cmd));
     Cmd->opcode = isRead ? NVMEOF_TCPK_OPC_READ : NVMEOF_TCPK_OPC_WRITE;
     Cmd->nsid   = NVMEOFND_NSID;
-    Cmd->cdw10  = lba;
+    Cmd->cdw10_11 = lba;
     Cmd->cdw12  = (blocks - 1) & 0xFFFFu;
     if (Eng->Standard && op != NVMEOFND_OPC_READ6 &&
         op != NVMEOFND_OPC_WRITE6 && (cdb[1] & 0x08) != 0) {
@@ -1112,7 +1112,7 @@ static NTSTATUS NvmeofndSubmitBatch(PNVMEOFND_ENGINE Eng, PVOID Conn, NVTCPK_CMD
                NvmeofndMergeLength(Eng, read, Lengths[end]) &&
                (Commands[end].cdw12 & ~0xffffu) == flags &&
                Commands[end].nsid == Commands[first].nsid &&
-               Commands[end].cdw10 == (ULONGLONG)Commands[first].cdw10 + bytes / Eng->BlockBytes) {
+               Commands[end].cdw10_11 == (ULONGLONG)Commands[first].cdw10_11 + bytes / Eng->BlockBytes) {
             bytes += Lengths[end++];
         }
         runs[nRuns++] = (NVMEOFND_IO_RUN){first, end, bytes};
@@ -1169,7 +1169,7 @@ static BOOLEAN NvmeofndCanMix(PSCSI_REQUEST_BLOCK Srb, PSCSI_REQUEST_BLOCK* Srbs
                              ULONG Count, ULONG Bytes)
 {
     const NVTCPK_CMD* request = &Commands[Count];
-    const ULONGLONG first = request->cdw10;
+    const ULONGLONG first = request->cdw10_11;
     const ULONGLONG end = first + (request->cdw12 & 0xffffu) + 1;
     if (Bytes > NVMEOFND_CHUNK_MIN ||
         (Srb->SrbFlags & SRB_FLAGS_QUEUE_ACTION_ENABLE) == 0 ||
@@ -1177,11 +1177,11 @@ static BOOLEAN NvmeofndCanMix(PSCSI_REQUEST_BLOCK Srb, PSCSI_REQUEST_BLOCK* Srbs
 
     for (ULONG i = 0; i < Count; i++) {
         const NVTCPK_CMD* queued = &Commands[i];
-        const ULONGLONG queuedEnd = (ULONGLONG)queued->cdw10 + (queued->cdw12 & 0xffffu) + 1;
+        const ULONGLONG queuedEnd = (ULONGLONG)queued->cdw10_11 + (queued->cdw12 & 0xffffu) + 1;
         if (Lengths[i] > NVMEOFND_CHUNK_MIN ||
             (Srbs[i]->SrbFlags & SRB_FLAGS_QUEUE_ACTION_ENABLE) == 0 ||
             Srbs[i]->QueueAction != SRB_SIMPLE_TAG_REQUEST ||
-            (request->opcode != queued->opcode && first < queuedEnd && queued->cdw10 < end)) {
+            (request->opcode != queued->opcode && first < queuedEnd && queued->cdw10_11 < end)) {
             return FALSE;
         }
     }
@@ -1378,6 +1378,7 @@ static VOID NvmeofndWorker(PVOID Context)
             KeSetEvent(&eng->Wake, IO_NO_INCREMENT, FALSE);
         }
     }
+    ExFreePoolWithTag(w, NVMEOFND_TAG);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -1385,15 +1386,12 @@ static NTSTATUS NvmeofndStartWorker(PNVMEOFND_ENGINE Eng)
 {
     ULONG i;
 
-    if (Eng->ThreadStarted) {
-        return STATUS_SUCCESS;
-    }
     if (Eng->Queues == 0) {
         Eng->Queues = 1;
     }
     for (i = 0; i < Eng->Queues; i++) {
         PNVMEOFND_WORKER_CTX ctx;
-        HANDLE hThread = NULL;
+        OBJECT_ATTRIBUTES attributes;
         NTSTATUS st;
 
         ctx = (PNVMEOFND_WORKER_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ctx),
@@ -1403,23 +1401,20 @@ static NTSTATUS NvmeofndStartWorker(PNVMEOFND_ENGINE Eng)
         }
         ctx->Eng = Eng;
         ctx->Index = i;
-        st = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+        InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        st = PsCreateSystemThread(&Eng->Threads[i], SYNCHRONIZE, &attributes, NULL, NULL,
                                   NvmeofndWorker, ctx);
         NvmeofndLogF("PsCreateSystemThread(worker %u) = 0x%08X", i, (unsigned)st);
         if (!NT_SUCCESS(st)) {
             ExFreePoolWithTag(ctx, NVMEOFND_TAG);
             break;
         }
-        // The thread owns its own reference once created; the handle is not needed
-        // (and must not be waited on, because this driver is never unloaded).
-        ZwClose(hThread);
     }
     NvmeofndTrace(L"TraceWorkerCreate", i);
     if (i == 0) {
         return STATUS_UNSUCCESSFUL;
     }
     Eng->Queues = i;
-    Eng->ThreadStarted = TRUE;
     NvmeofndLogF("worker threads started: %u connection(s) in flight", i);
     return STATUS_SUCCESS;
 }
@@ -1520,107 +1515,80 @@ static ULONG NvmeofndReadDepth(BOOLEAN Standard)
     return min(max(d, 1u), limit);
 }
 
-// Idempotent: HwInitialize calls it once, and a device restart finds the engine
-// already built and simply reuses it.
-static NTSTATUS NvmeofndEngineAttach(PNVMEOFND_EXTENSION Ext)
+// Return partially initialized engines as well, so a failed attempt can be
+// released without publishing it to HwStartIo.
+static NTSTATUS NvmeofndCreateEngine(PNVMEOFND_ENGINE* out)
 {
     NTSTATUS st;
-
-    if (g_engine == NULL) {
-        PNVMEOFND_ENGINE eng = (PNVMEOFND_ENGINE)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                                                sizeof(NVMEOFND_ENGINE),
-                                                                NVMEOFND_TAG);
-        if (eng == NULL) {
-            NvmeofndLogF("!! no non-paged pool for the engine");
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        RtlZeroMemory(eng, sizeof(*eng));
-        KeInitializeSpinLock(&eng->Lock);
-        KeInitializeEvent(&eng->Wake, NotificationEvent, FALSE);
-        eng->IdBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, NVMEOF_TCPK_MAX_DATA, NVMEOFND_TAG);
-        if (eng->IdBuf == NULL) {
-            NvmeofndLogF("!! no non-paged pool for the Identify buffer");
-            ExFreePoolWithTag(eng, NVMEOFND_TAG);      // nothing points at it yet
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        g_engine = eng;
-        NvmeofndLogF("engine %p allocated (non-paged, %u slots, never freed on purpose)",
-                     eng, (unsigned)NVMEOFND_MAX_PENDING);
-    }
-
-    if (g_engine->Conn[0] == NULL && !g_engine->ThreadStarted) {
-        st = NvmeofndConnect(g_engine, FALSE);
-        if (!NT_SUCCESS(st)) {
-            return st;
-        }
-    } else {
-        NvmeofndLogF("connection already open (%p): reusing it", g_engine->Conn[0]);
-    }
+    PNVMEOFND_ENGINE eng = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*eng), NVMEOFND_TAG);
+    *out = eng;
+    if (!eng) return STATUS_INSUFFICIENT_RESOURCES;
+    KeInitializeSpinLock(&eng->Lock);
+    KeInitializeEvent(&eng->Wake, NotificationEvent, FALSE);
+#ifdef NVMEOFND_RDMA_SIM
+    if (InterlockedCompareExchangePointer(&g_simOwner, eng, NULL)) return STATUS_DEVICE_BUSY;
+#endif
+    eng->IdBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, NVMEOF_TCPK_MAX_DATA, NVMEOFND_TAG);
+    if (!eng->IdBuf) return STATUS_INSUFFICIENT_RESOURCES;
+    st = NvmeofndConnect(eng, FALSE);
+    if (!NT_SUCCESS(st)) return st;
 
     // Extra connections = extra commands in flight.  Each one is a separate
     // NVMe/TCP connection, which is exactly how the standard expresses multiple
     // queues; the target already serves each connection in its own thread.
 #ifdef NVMEOFND_RDMA_SIM
-    g_engine->Queues = 1;
+    eng->Queues = 1;
 #else
-    g_engine->Queues = g_engine->Standard ? 1 : NvmeofndReadQueues();
+    eng->Queues = eng->Standard ? 1 : NvmeofndReadQueues();
     {
         ULONG i;
-        for (i = 1; i < g_engine->Queues; i++) {
+        for (i = 1; i < eng->Queues; i++) {
             PVOID extra = NULL;
-            if (g_engine->Conn[i] != NULL) {
+            if (eng->Conn[i] != NULL) {
                 continue;
             }
-            st = NvtcpOpen(&g_registration, &g_wskProvider, NVMEOFND_TARGET_IPV4,
+            st = NvtcpOpen(&eng->Registration, &eng->Provider, NVMEOFND_TARGET_IPV4,
                            (USHORT)NVMEOFND_TARGET_PORT, &extra);
             if (!NT_SUCCESS(st)) {
                 NvmeofndLogF("extra connection %u/%u failed 0x%08X; keeping %u queue(s)",
-                             i, g_engine->Queues, (unsigned)st, i);
-                g_engine->Queues = i;
+                             i, eng->Queues, (unsigned)st, i);
+                eng->Queues = i;
                 break;
             }
-            g_engine->Conn[i] = extra;
+            eng->Conn[i] = extra;
         }
     }
 #endif
     NvmeofndLogF("queues: %u connection(s) -> up to %u commands in flight",
-                 g_engine->Queues, g_engine->Queues);
+                 eng->Queues, eng->Queues);
 
-    if (g_engine->Standard) {
-        g_engine->PipeDepth = NvmeofndReadDepth(TRUE);
+    if (eng->Standard) {
+        eng->PipeDepth = NvmeofndReadDepth(TRUE);
     } else {
         // Preserve the private loopback transport's one-command startup.
-        g_engine->PipeDepth = 1;
+        eng->PipeDepth = 1;
         NvmeofndTrace(L"nvmeofnd_pipelinedepth", 1);
     }
-    NvmeofndTrace(L"TracePipelineDepth", g_engine->PipeDepth);
+    NvmeofndTrace(L"TracePipelineDepth", eng->PipeDepth);
     NvmeofndLogF("pipeline depth at attach: %u; nvmeofnd_pipelinedepth is a live knob",
-                  g_engine->PipeDepth);
+                  eng->PipeDepth);
 
-    g_engine->ChunkCheckedAt = 0;
-    if (g_engine->Standard) {
-        if (g_engine->MergeBuffer == NULL) {
-            g_engine->MergeBuffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, NVMEOFND_CHUNK_MAX, NVMEOFND_TAG);
+    eng->ChunkCheckedAt = 0;
+    if (eng->Standard) {
+        if (eng->MergeBuffer == NULL) {
+            eng->MergeBuffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, NVMEOFND_CHUNK_MAX, NVMEOFND_TAG);
         }
-        g_engine->ChunkBytes = g_engine->MaxIoBytes;
-        NvmeofndRefreshChunk(g_engine);
+        eng->ChunkBytes = eng->MaxIoBytes;
+        NvmeofndRefreshChunk(eng);
     } else {
-        g_engine->ChunkBytes = NVMEOFND_CHUNK_MIN;
+        eng->ChunkBytes = NVMEOFND_CHUNK_MIN;
         NvmeofndTrace(L"nvmeofnd_chunkkb", NVMEOFND_CHUNK_MIN / 1024u);
     }
-    NvmeofndTrace(L"TraceChunkBytes", g_engine->ChunkBytes);
+    NvmeofndTrace(L"TraceChunkBytes", eng->ChunkBytes);
     NvmeofndLogF("command size at boot: %u bytes; nvmeofnd_chunkkb is re-read live (1 s)",
-                 g_engine->ChunkBytes);
+                 eng->ChunkBytes);
 
-    st = NvmeofndStartWorker(g_engine);
-    if (!NT_SUCCESS(st)) {
-        return st;
-    }
-
-    Ext->Eng        = g_engine;
-    Ext->Blocks     = g_engine->Blocks;
-    Ext->BlockBytes = g_engine->BlockBytes;
-    return STATUS_SUCCESS;
+    return NvmeofndStartWorker(eng);
 }
 
 // ---------------------------------------------------------------------------
@@ -1808,7 +1776,7 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
 
     case NVMEOFND_OPC_READ_CAPACITY10: {
         PUCHAR out = (PUCHAR)buffer;
-        ULONG  lastLba = ext->Blocks - 1;
+        ULONG lastLba = (ULONG)min(ext->Blocks - 1, MAXULONG);
         if (out == NULL || Srb->DataTransferLength < 8) {
             NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_ERROR);
             return;
@@ -1817,6 +1785,7 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
         out[2] = (UCHAR)(lastLba >> 8);  out[3] = (UCHAR)(lastLba);
         out[4] = (UCHAR)(ext->BlockBytes >> 24); out[5] = (UCHAR)(ext->BlockBytes >> 16);
         out[6] = (UCHAR)(ext->BlockBytes >> 8);  out[7] = (UCHAR)(ext->BlockBytes);
+        Srb->DataTransferLength = 8;
         Srb->ScsiStatus = NVMEOFND_STAT_GOOD;
         NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_SUCCESS);
         return;
@@ -1824,21 +1793,29 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
 
     case NVMEOFND_OPC_SERVICE_IN16: {
         // SERVICE ACTION IN(16), service action 0x10 = READ CAPACITY(16).
-        PUCHAR out = (PUCHAR)buffer;
+        UCHAR out[32] = {0};
+        ULONG give;
         ULONGLONG last = (ULONGLONG)(ext->Blocks - 1);
-        if ((cdb[1] & 0x1F) != 0x10 || out == NULL || Srb->DataTransferLength < 32) {
+        if (Srb->CdbLength < 16 || (cdb[1] & 0x1F) != 0x10) {
+            Srb->DataTransferLength = 0;
             NvmeofndSetSense(DeviceExtension, Srb, NVMEOFND_SENSE_ILLEGAL_REQ, 0x20, 0x00);
             NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_ERROR);
             return;
         }
-        RtlZeroMemory(out, 32);
+        give = min(NvmeofndBe32(cdb + 10), min(Srb->DataTransferLength, sizeof(out)));
+        if (give && buffer == NULL) {
+            Srb->DataTransferLength = 0;
+            NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_ERROR);
+            return;
+        }
         out[0] = (UCHAR)(last >> 56); out[1] = (UCHAR)(last >> 48);
         out[2] = (UCHAR)(last >> 40); out[3] = (UCHAR)(last >> 32);
         out[4] = (UCHAR)(last >> 24); out[5] = (UCHAR)(last >> 16);
         out[6] = (UCHAR)(last >> 8);  out[7] = (UCHAR)(last);
         out[8] = (UCHAR)(ext->BlockBytes >> 24); out[9] = (UCHAR)(ext->BlockBytes >> 16);
         out[10] = (UCHAR)(ext->BlockBytes >> 8); out[11] = (UCHAR)(ext->BlockBytes);
-        Srb->DataTransferLength = 32;
+        if (give) RtlCopyMemory(buffer, out, give);
+        Srb->DataTransferLength = give;
         Srb->ScsiStatus = NVMEOFND_STAT_GOOD;
         NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_SUCCESS);
         return;
@@ -1896,39 +1873,34 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
     case NVMEOFND_OPC_WRITE6:
     case NVMEOFND_OPC_READ10:
     case NVMEOFND_OPC_WRITE10:
+    case NVMEOFND_OPC_READ12:
+    case NVMEOFND_OPC_WRITE12:
     case NVMEOFND_OPC_READ16:
     case NVMEOFND_OPC_WRITE16: {
-        BOOLEAN isRead = (op == NVMEOFND_OPC_READ6 || op == NVMEOFND_OPC_READ10 ||
-                          op == NVMEOFND_OPC_READ16);
-        ULONG lba = 0, blocks = 0, bytes;
+        BOOLEAN isRead = op == NVMEOFND_OPC_READ6 || op == NVMEOFND_OPC_READ10 ||
+                         op == NVMEOFND_OPC_READ12 || op == NVMEOFND_OPC_READ16;
+        ULONG blocks, bytes;
+        ULONGLONG lba;
         ULONG flags = 0;
-        ULONGLONG lba64 = 0;
         NTSTATUS st;
         UCHAR    nvmeStatus = 0xFF;
         ULONG    done = 0;
 
-        if (op == NVMEOFND_OPC_READ6 || op == NVMEOFND_OPC_WRITE6) {
-            lba    = ((ULONG)(cdb[1] & 0x1F) << 16) | ((ULONG)cdb[2] << 8) | cdb[3];
-            blocks = (cdb[4] == 0) ? 256u : (ULONG)cdb[4];
-        } else if (op == NVMEOFND_OPC_READ10 || op == NVMEOFND_OPC_WRITE10) {
-            lba    = ((ULONG)cdb[2] << 24) | ((ULONG)cdb[3] << 16) | ((ULONG)cdb[4] << 8) | cdb[5];
-            blocks = ((ULONG)cdb[7] << 8) | cdb[8];
-        } else {
-            lba64  = ((ULONGLONG)cdb[2] << 56) | ((ULONGLONG)cdb[3] << 48) |
-                     ((ULONGLONG)cdb[4] << 40) | ((ULONGLONG)cdb[5] << 32) |
-                     ((ULONGLONG)cdb[6] << 24) | ((ULONGLONG)cdb[7] << 16) |
-                     ((ULONGLONG)cdb[8] << 8)  | (ULONGLONG)cdb[9];
-            blocks = ((ULONG)cdb[10] << 24) | ((ULONG)cdb[11] << 16) |
-                     ((ULONG)cdb[12] << 8)  | (ULONG)cdb[13];
-            lba    = (lba64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (ULONG)lba64;
+        if (!NvmeofndDecodeRw(Srb, &lba, &blocks)) {
+            Srb->DataTransferLength = 0;
+            NvmeofndSetSense(DeviceExtension, Srb, NVMEOFND_SENSE_ILLEGAL_REQ, 0x24, 0);
+            NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_ERROR);
+            return;
         }
 
         if (blocks == 0) {
+            Srb->DataTransferLength = 0;
             Srb->ScsiStatus = NVMEOFND_STAT_GOOD;
             NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_SUCCESS);
             return;
         }
-        if (lba64 > 0xFFFFFFFFull || lba >= ext->Blocks || blocks > (ext->Blocks - lba)) {
+        if (lba >= ext->Blocks || blocks > (ext->Blocks - lba)) {
+            Srb->DataTransferLength = 0;
             NvmeofndSetSense(DeviceExtension, Srb, NVMEOFND_SENSE_ILLEGAL_REQ, 0x21, 0x00);
             NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_ERROR);
             return;
@@ -1960,7 +1932,7 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
         if (!NT_SUCCESS(st)) {
             Srb->DataTransferLength = done; // Only chunks with a successful completion.
             ext->TransportErrors++;
-            NvmeofndLogF("!! %s lba=%u blocks=%u bytes=%u: transport 0x%08X nvme_status=0x%02X"
+            NvmeofndLogF("!! %s lba=%llu blocks=%u bytes=%u: transport 0x%08X nvme_status=0x%02X"
                          " (done %u bytes)",
                          isRead ? "READ" : "WRITE", lba, blocks, bytes,
                          (unsigned)st, (unsigned)nvmeStatus, done);
@@ -2056,13 +2028,15 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
 //  the adapter start, and the geometry is reported through SCSI commands that
 //  are answered from the namespace Identify taken there.
 // ---------------------------------------------------------------------------
+static VIRTUAL_HW_FIND_ADAPTER NvmeofndFindAdapter;
 static ULONG NvmeofndFindAdapter(PVOID DeviceExtension, PVOID HwContext, PVOID BusInformation,
-                                 PCHAR ArgumentString, PPORT_CONFIGURATION_INFORMATION ConfigInfo,
+                                 PVOID LowerDevice, PCHAR ArgumentString, PPORT_CONFIGURATION_INFORMATION ConfigInfo,
                                  PBOOLEAN Again)
 {
     UNREFERENCED_PARAMETER(DeviceExtension);
     UNREFERENCED_PARAMETER(HwContext);
     UNREFERENCED_PARAMETER(BusInformation);
+    UNREFERENCED_PARAMETER(LowerDevice);
     UNREFERENCED_PARAMETER(ArgumentString);
     UNREFERENCED_PARAMETER(Again);
 
@@ -2097,99 +2071,83 @@ static ULONG NvmeofndFindAdapter(PVOID DeviceExtension, PVOID HwContext, PVOID B
 }
 
 // ---------------------------------------------------------------------------
-//  HwInitialize - the adapter start, and the ONE place the remote namespace is
-//  brought up.  StorPort calls this at PASSIVE_LEVEL; if that is not the IRQL
-//  this build sees, the bring-up is refused rather than blocking at DISPATCH.
-//  The connection is open before BusChangeDetected is posted, so the first
-//  READ CAPACITY Windows sends already carries the real remote size.
-// ---------------------------------------------------------------------------
-static BOOLEAN NvmeofndInitialize(PVOID DeviceExtension)
+// A TCP target or its network adapter may become available after Windows
+// starts the virtual adapter. Keep discovery off the PnP startup thread.
+static NTSTATUS NvmeofndAttachDisk(PNVMEOFND_EXTENSION ext)
 {
-    PNVMEOFND_EXTENSION ext = (PNVMEOFND_EXTENSION)DeviceExtension;
-    NTSTATUS st;
-    ULONG irql = KeGetCurrentIrql();
-
-    NvmeofndTrace(L"TraceInitialize", 1);
-    NvmeofndTrace(L"TraceInitIrql", irql);
-#ifdef NVMEOFND_RDMA_SIM
-    NvmeofndLogF("HwInitialize: attach simulated RDMA queues (IRQL %u)", (unsigned)irql);
-#else
-    NvmeofndLogF("=== HwInitialize: bring up NVMe/TCP %s:%u (IRQL %u) ===",
-                 "127.0.0.1", (unsigned)NVMEOFND_TARGET_PORT, (unsigned)irql);
-#endif
-
-    ext->BlockBytes = NVMEOFND_BLOCK_BYTES;
-    ext->Ready      = FALSE;
-
-    if (irql != PASSIVE_LEVEL) {
-        // NvtcpOpen blocks for ~2 s when it fails and NvtcpCommand waits up to
-        // 30 s: doing that at DISPATCH_LEVEL is how a machine looks frozen.
-        NvmeofndLogF("!! HwInitialize at IRQL %u, not PASSIVE_LEVEL: refusing to open the"
-                     " connection here and failing the adapter start instead", (unsigned)irql);
-        ext->InitStatus = (ULONG)STATUS_INVALID_DEVICE_STATE;
-        NvmeofndLogFlush();
-        return FALSE;
-    }
-
-    st = NvmeofndEngineAttach(ext);
+    PNVMEOFND_ENGINE eng;
+    NTSTATUS st = NvmeofndCreateEngine(&eng);
     ext->InitStatus = (ULONG)st;
     NvmeofndTrace(L"TraceEngineAttach", (ULONG)st);
     if (!NT_SUCCESS(st)) {
-        NvmeofndLogF("!! bring-up failed 0x%08X: the adapter will not start and no LUN is"
-                     " announced", (unsigned)st);
-        NvmeofndPublishStats(DeviceExtension);
-        NvmeofndLogFlush();
-        return FALSE;
+        if (eng) NvmeofndReleaseEngine(eng);
+        return st;
     }
-
-    NvmeofndTrace(L"TraceBlocks", ext->Blocks);
-    NvmeofndTrace(L"TraceBlockBytes", ext->BlockBytes);
+#ifndef NVMEOFND_RDMA_SIM
+    if (KeReadStateEvent(&ext->DiscoveryStop)) {
+        NvmeofndReleaseEngine(eng);
+        return STATUS_CANCELLED;
+    }
+#endif
+    ext->Blocks = eng->Blocks;
+    ext->BlockBytes = eng->BlockBytes;
     ext->Ready = TRUE;
-
-    // Announce the LUN: until this fires, the storage stack does not know the
-    // device exists and nothing else in this file is ever called.
-    // StorPort takes PathId, TargetId AND Lun here.  With only one argument the
-    // other two are read off the stack, so the device at (0,0,0) is never announced and
-    // StorPort never scans it - measured as a running adapter that receives no SCSI
-    // command at all, only one WMI SRB.
-    StorPortNotification(BusChangeDetected, DeviceExtension, 0, 0, 0);
+    InterlockedExchangePointer((PVOID volatile*)&ext->Eng, eng);
+    NvmeofndTrace(L"TraceBlocks", (ULONG)ext->Blocks);
+    NvmeofndTrace(L"TraceBlocksHigh", (ULONG)(ext->Blocks >> 32));
+    NvmeofndTrace(L"TraceBlockBytes", ext->BlockBytes);
+    StorPortNotification(BusChangeDetected, ext, 0);
     NvmeofndTrace(L"TraceBusChange", 1);
-
-    NvmeofndLogF("adapter ready: %u blocks x %u bytes = %llu MiB from the remote namespace;"
-                 " bus change announced", ext->Blocks, ext->BlockBytes,
-                 ((ULONGLONG)ext->Blocks * ext->BlockBytes) >> 20);
-    NvmeofndPublishStats(DeviceExtension);
-    NvmeofndLogFlush();
-    return TRUE;
+    NvmeofndPublishStats(ext);
+    return STATUS_SUCCESS;
 }
 
-// ---------------------------------------------------------------------------
-//  HwStartIo - DISPATCH_LEVEL.  This function must never block, so it does not
-//  touch the transport at all: it queues the SRB and returns TRUE, and the
-//  PASSIVE worker completes it.  The only work done here is one spinlock, a
-//  16-byte copy into a preallocated slot and an event set.
-// ---------------------------------------------------------------------------
+#ifndef NVMEOFND_RDMA_SIM
+static VOID NvmeofndDiscover(PVOID context)
+{
+    PNVMEOFND_EXTENSION ext = (PNVMEOFND_EXTENSION)context;
+    ULONG delay = 1;
+    while (!KeReadStateEvent(&ext->DiscoveryStop)) {
+        LARGE_INTEGER interval;
+        if (NT_SUCCESS(NvmeofndAttachDisk(ext))) break;
+        interval.QuadPart = -(LONGLONG)delay * 10000000;
+        KeWaitForSingleObject(&ext->DiscoveryStop, Executive, KernelMode, FALSE, &interval);
+        delay = min(delay * 2, 30u);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+#endif
+
+static BOOLEAN NvmeofndInitialize(PVOID DeviceExtension)
+{
+    PNVMEOFND_EXTENSION ext = (PNVMEOFND_EXTENSION)DeviceExtension;
+    NvmeofndTrace(L"TraceInitialize", 1);
+    NvmeofndTrace(L"TraceInitIrql", KeGetCurrentIrql());
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
+    if (ext->Eng) return TRUE;
+#ifdef NVMEOFND_RDMA_SIM
+    return NT_SUCCESS(NvmeofndAttachDisk(ext));
+#else
+    if (ext->DiscoveryThread) return TRUE;
+    OBJECT_ATTRIBUTES attributes;
+    InitializeObjectAttributes(&attributes, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+    KeInitializeEvent(&ext->DiscoveryStop, NotificationEvent, FALSE);
+    return NT_SUCCESS(PsCreateSystemThread(&ext->DiscoveryThread, SYNCHRONIZE, &attributes,
+                                          NULL, NULL, NvmeofndDiscover, ext));
+#endif
+}
+
 static BOOLEAN NvmeofndStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
 {
     PNVMEOFND_EXTENSION ext = (PNVMEOFND_EXTENSION)DeviceExtension;
-    PNVMEOFND_ENGINE eng = ext->Eng;
+    PNVMEOFND_ENGINE eng = InterlockedCompareExchangePointer((PVOID volatile*)&ext->Eng, NULL, NULL);
     KIRQL irql;
     BOOLEAN pushed = FALSE;
 
     if (eng == NULL) {
         Srb->DataTransferLength = 0;
-        // Bring-up failed, so there is no engine and no worker.  Fail with sense
-        // here rather than queueing a request nobody would ever complete.
-        ext->TotalSrbs++;
-        ext->NotReadyAnswers++;
-        if (Srb->Function == SRB_FUNCTION_WMI) {
-            Srb->SrbStatus = SRB_STATUS_SUCCESS;
-        } else if (Srb->Function == SRB_FUNCTION_EXECUTE_SCSI) {
-            NvmeofndSetSense(DeviceExtension, Srb, NVMEOFND_SENSE_NOT_READY, 0x04, 0x02);
-            Srb->SrbStatus = SRB_STATUS_ERROR;
-        } else {
-            Srb->SrbStatus = SRB_STATUS_INVALID_REQUEST;
-        }
+        // No namespace exists on this adapter until discovery publishes it.
+        Srb->SrbStatus = Srb->Function == SRB_FUNCTION_WMI ? SRB_STATUS_SUCCESS : SRB_STATUS_NO_DEVICE;
         StorPortNotification(RequestComplete, DeviceExtension, Srb);
         return TRUE;
     }
@@ -2265,11 +2223,7 @@ static SCSI_ADAPTER_CONTROL_STATUS NvmeofndAdapterControl(PVOID DeviceExtension,
     // that list untouched makes the adapter fail to start - measured here as problem
     // 10 with HwFindAdapter completing and HwInitialize never being reached.
     //
-    // Every entry is left FALSE on purpose: in particular ScsiStopAdapter is NOT
-    // claimed, so StorPort never calls back into this driver while tearing the
-    // adapter down.  There is nothing to release (the engine is never freed and
-    // no unload path exists), so the safest stop path is the one that does not
-    // call here at all.
+    // Resource release is handled by the virtual miniport's PASSIVE remove callback.
     if (ControlType == ScsiQuerySupportedControlTypes) {
         PSCSI_SUPPORTED_CONTROL_TYPE_LIST list = (PSCSI_SUPPORTED_CONTROL_TYPE_LIST)Parameters;
         ULONG i;
@@ -2288,18 +2242,59 @@ static SCSI_ADAPTER_CONTROL_STATUS NvmeofndAdapterControl(PVOID DeviceExtension,
 }
 
 // ---------------------------------------------------------------------------
-//  DriverEntry
-//
-//  WSK registration lives here because it belongs to the DRIVER's lifetime, not
-//  the adapter's: WskDeregister must not be called on a registration that never
-//  succeeded, and a live registration must not outlive the image.  Capturing the
-//  provider NPI and opening the socket is HwInitialize's job (PASSIVE as well,
-//  but that is the adapter start and it is where the namespace geometry is
-//  learned).
-//
-//  Failure paths here DO clean up, because DriverEntry runs in a normal system
-//  thread and is not the unload path.
-// ---------------------------------------------------------------------------
+static VOID NvmeofndReleaseEngine(PNVMEOFND_ENGINE eng)
+{
+    InterlockedExchange(&eng->Stop, 1);
+    KeSetEvent(&eng->Wake, IO_NO_INCREMENT, FALSE);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(eng->Threads); ++i) {
+        if (eng->Threads[i]) {
+            ZwWaitForSingleObject(eng->Threads[i], FALSE, NULL);
+            ZwClose(eng->Threads[i]);
+        }
+    }
+    while (eng->Count) {
+        PSCSI_REQUEST_BLOCK srb = eng->Slot[eng->Head].Srb;
+        PVOID ext = eng->Slot[eng->Head].Ext;
+        eng->Head = (eng->Head + 1) % NVMEOFND_MAX_PENDING;
+        --eng->Count;
+        srb->DataTransferLength = 0;
+        NvmeofndComplete(ext, srb, SRB_STATUS_NO_DEVICE);
+    }
+    for (ULONG i = 0; i < RTL_NUMBER_OF(eng->Conn); ++i)
+        if (eng->Conn[i]) (void)NvmeofndClose(eng->Conn[i]);
+    if (eng->AdminConn) (void)NvmeofndClose(eng->AdminConn);
+#ifdef NVMEOFND_RDMA_SIM
+    if (g_simOwner == eng) {
+        if (g_sim.Media) ExFreePoolWithTag(g_sim.Media, NVMEOFND_TAG);
+        RtlZeroMemory(&g_sim, sizeof(g_sim));
+        InterlockedExchangePointer(&g_simOwner, NULL);
+    }
+#else
+    if (eng->Captured) WskReleaseProviderNPI(&eng->Registration);
+    if (eng->Registered) WskDeregister(&eng->Registration);
+#endif
+    if (eng->MergeBuffer) ExFreePoolWithTag(eng->MergeBuffer, NVMEOFND_TAG);
+    if (eng->IdBuf) ExFreePoolWithTag(eng->IdBuf, NVMEOFND_TAG);
+    ExFreePoolWithTag(eng, NVMEOFND_TAG);
+}
+
+// Storport invokes this final callback at PASSIVE_LEVEL.
+static VOID NvmeofndFreeAdapter(PVOID DeviceExtension)
+{
+    PNVMEOFND_EXTENSION ext = (PNVMEOFND_EXTENSION)DeviceExtension;
+#ifndef NVMEOFND_RDMA_SIM
+    if (ext->DiscoveryThread) {
+        KeSetEvent(&ext->DiscoveryStop, IO_NO_INCREMENT, FALSE);
+        ZwWaitForSingleObject(ext->DiscoveryThread, FALSE, NULL);
+        ZwClose(ext->DiscoveryThread);
+        ext->DiscoveryThread = NULL;
+    }
+#endif
+    PNVMEOFND_ENGINE eng = InterlockedExchangePointer((PVOID volatile*)&ext->Eng, NULL);
+    if (eng) NvmeofndReleaseEngine(eng);
+    ext->Ready = FALSE;
+}
+
 NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
 {
     NTSTATUS st;
@@ -2315,38 +2310,11 @@ NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
                  (unsigned)NVMEOFND_TARGET_PORT, (unsigned)NVMEOFND_NSID);
 #endif
 
-    // No DriverUnload is installed, here or anywhere else: this driver is
-    // designed to be loaded once and left loaded until reboot.
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        NvmeofndLogF("!! DriverEntry at IRQL %u: WskRegister would be illegal, failing",
-                     (unsigned)KeGetCurrentIrql());
-        return STATUS_INVALID_DEVICE_STATE;
-    }
-
-#ifndef NVMEOFND_RDMA_SIM
-    g_wskDispatch.Version      = MAKE_WSK_VERSION(1, 0);
-    g_wskDispatch.Reserved     = 0;
-    g_wskDispatch.WskClientEvent = NULL;      // no event callbacks are used
-    g_wskClient.ClientContext  = NULL;
-    g_wskClient.Dispatch       = &g_wskDispatch;
-
-    st = WskRegister(&g_wskClient, &g_registration);
-    NvmeofndTrace(L"TraceWskRegister", (ULONG)st);
-    NvmeofndLogF("WskRegister = 0x%08X", (unsigned)st);
-    NvmeofndLogFlush();
-    if (!NT_SUCCESS(st)) {
-        // Nothing was registered, so there is nothing to deregister and nothing
-        // else in this driver can work: fail the load and leave no state behind.
-        NvmeofndLogF("!! WskRegister failed: the load is refused (no WSK, no transport)");
-        NvmeofndLogFlush();
-        return st;
-    }
-    g_registered = TRUE;
-#endif
-
     hw.HwInitializationDataSize = sizeof(HW_INITIALIZATION_DATA);
     hw.AdapterInterfaceType     = Internal;          // virtual: no bus, no hardware
     hw.HwInitialize             = NvmeofndInitialize;
+    hw.FeatureSupport           = STOR_FEATURE_VIRTUAL_MINIPORT;
+    hw.HwFreeAdapterResources   = NvmeofndFreeAdapter;
     hw.HwStartIo                = NvmeofndStartIo;
     hw.HwFindAdapter            = NvmeofndFindAdapter;
     hw.HwResetBus               = NvmeofndResetBus;
@@ -2370,21 +2338,6 @@ NTSTATUS DriverEntry(PVOID DriverObject, PVOID RegistryPath)
                  (unsigned)st, (unsigned)hw.HwInitializationDataSize);
     NvmeofndLogFlush();
 
-#ifndef NVMEOFND_RDMA_SIM
-    if (!NT_SUCCESS(st)) {
-        // StorPort refused the driver, so no adapter will ever start: release the
-        // WSK registration instead of leaving a live callback into an image that
-        // is about to unload.
-        NvmeofndLogF("!! StorPortInitialize failed; deregistering WSK and failing the load");
-        NvmeofndLogFlush();
-        if (g_npiCaptured) {
-            WskReleaseProviderNPI(&g_registration);
-            g_npiCaptured = FALSE;
-        }
-        WskDeregister(&g_registration);
-        g_registered = FALSE;
-    }
-#endif
     return st;
 }
 
