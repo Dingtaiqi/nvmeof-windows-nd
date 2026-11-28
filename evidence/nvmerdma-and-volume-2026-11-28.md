@@ -38,6 +38,31 @@ This is a single software RDMA run on the lab host. A Windows parity run require
 
 ## Reproduction and evidence
 
+### Windows decoding of Linux namespace geometry
+
+Linux `nvme id-ns -b` captured the 4,096-byte Identify Namespace response over
+Soft-RoCE from a temporary 384 MiB namespace. The Linux block device reported
+4,096 bytes per logical sector and 402,653,184 bytes in total. The response
+SHA-256 is `efd68ccf0a3aeb384b6ab1b68092797b8d136ecb692212942bcd2971c86bfe69`.
+
+Replaying this page through the Windows RDMA geometry decoder and the bridge's
+READ CAPACITY(10) encoder produced 98,304 blocks, last LBA 98,303 and 4,096 bytes
+per block. The previous F5 code read the metadata byte as the size exponent
+and would have reported 48 MiB. F5 now uses the selected LBA format for the
+bridge and for the byte lengths in RDMA commands. The read-only filesystem
+survey still parses 512-byte-sector disks only.
+
+Wire regressions exercise 512-byte and 4 KiB sectors, active format 17, metadata,
+unusable geometry and an unrepresentable byte capacity. The iSCSI regression
+also checks the sentinel that prompts a large-disk initiator to request READ
+CAPACITY(16). The negotiated I/O queue count now honors the smaller of the
+submission and completion grants. The initiator creates the corresponding
+NetworkDirect queue pairs after negotiation. Asymmetric grants were tested
+offline. The Windows SDK build and all six offline suites passed. Windows
+NetworkDirect enumeration returned zero local addresses for the live I/O test.
+
+### Build commands and artifacts
+
 - Build F5 with `src/run_f5.ps1 -BuildOnly` using the x64 tools for [NetworkDirect 2.0.1](https://www.nuget.org/packages/NetworkDirect/2.0.1). Point `ND_NDUTIL_INC` and `ND_NDUTIL_LIB` at the SDK's include and x64 library directories.
 - In an x64 developer prompt, run `cl /nologo /W4 /WX /O2 /std:c++17 /EHsc /I"%ND_NDUTIL_INC%" src\rdma_cq_selftest.cpp /link /LIBPATH:"%ND_NDUTIL_LIB%" ndutil.lib ws2_32.lib` to compile the standalone completion test, then run it. Run `src\driver\build_k.cmd` for the NDK probe.
 - The local evidence archive contains the raw fio cases, CRC and Flush results, Windows enumeration and drive proofs, the Linux read-only file check, build logs, and the guarded scripts used on the disposable lab guests. Its SHA-256 manifest covers the included files.
