@@ -1,6 +1,6 @@
 # Windows-to-Windows NVMe/RDMA disk mapping
 
-Windows Server 2025 (build 26100) used the project's StorPort initiator code to mount a file-backed namespace served by F5 on a second Windows machine. The target hosted the backing file on NTFS. A software NDK provider in the guest and simulated NetworkDirect queues on the target exchanged capsules, completions and data over an SSH-forwarded byte stream. Both Windows storage stacks and the F5 command handlers ran on the two machines. Vendor RDMA providers, DMA offload, hardware throughput and physical network failure recovery remain untested on this path.
+Windows Server 2025 (build 26100) used the project's StorPort initiator code to mount a file-backed namespace served by F5 on a second Windows machine. The target hosted the backing file on NTFS. A software NDK provider in the guest and simulated NetworkDirect queues on the target exchanged capsules, completions and data over an SSH-forwarded byte stream. Both Windows storage stacks and the F5 command handlers ran on the two machines. The native StorPort path over a physical RNIC, hardware throughput and physical-link failure recovery remain unverified. A separate F5 user-mode test exercised the physical Windows adapter as described below.
 
 ## Results
 
@@ -16,6 +16,12 @@ Windows Server 2025 (build 26100) used the project's StorPort initiator code to 
 [Recorded guest and target output](windows-to-windows-rdma-2026-11-29.txt)
 
 The target returns a namespace UUID derived from the backing file's Windows volume serial number, file ID and creation time. A copy is a different namespace. Filesystems without the required file identity information cannot supply this UUID for automatic reconnect. Images larger than 48 MiB must contain whole 512-byte sectors. They use file I/O with 128 KiB registered transfer buffers per outstanding slot. The current native initiator splits larger storage requests into at most 64 KiB commands.
+
+## Physical Windows NetworkDirect loopback
+
+On a Windows 11 Pro for Workstations host (build 26200), the HP 544+FLR-QSFP / ConnectX-3 Pro ports were cabled together. Both links reported 40 Gb/s with WinOF 5.50.14740.1 and RDMA operational. Using the same F5 binary as the two-host fixture, the target bound to 192.168.100.2 and the user-mode initiator to 192.168.100.3. Four I/O queues connected and the protocol suite completed 75 I/O commands with zero reported failures on either endpoint.
+
+The initiator then wrote a 64 MiB source file to a new file-backed namespace in 1,024 commands, issued Flush, and opened another connection to read the entire image back. The source, backing image and returned file had identical SHA-256 digests. While idle both ports recorded zero RDMA byte deltas. During the write, port #6 transmitted 70,301,956 RDMA bytes and port #5 received 68,272,396. During the read, port #5 transmitted 70,276,260 and port #6 received 68,246,400. These are adapter counters. The 40 Gb/s value is the negotiated link speed. This run exercised F5 at both ends of a single physical adapter. [Hardware output and file digests](connectx3-windows-loopback-2026-11-29.txt)
 
 ## Connecting two Windows hosts with physical RDMA adapters
 
