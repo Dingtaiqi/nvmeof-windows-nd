@@ -61,4 +61,4 @@ For a two-machine test without RDMA hardware, run `f5_interop.exe -simpeer 28497
 
 In the disposable guest use the separate `nvmeofndkqa` fixture package and its trusted test certificate. Configure `HKLM:\SYSTEM\CurrentControlSet\Services\nvmeofndkqa\Parameters` before installing `root\nvmeofndkqa`. Use DWORD values `TestPeerLoopbackPort=28497`, `InterfaceIndex=1`, `NamespaceId=1`, `TargetPort=4420`, string values `LocalIPv4=127.0.0.1`, `TargetIPv4=127.0.0.1`, `TargetNqn=nqn.2024-01.local.rdma:windows-nd`, and a unique host NQN and corresponding 16-byte binary HostId in UUID display order. The fixture uses the software peer only when the loopback port is set. All socket endpoints in this setup listen on loopback. The fixture carries only its documented subset of capsule and data exchanges. This stream is a project test transport.
 
-[Native driver build and fixture packaging](native-rdma-storport-2026-11-29.md) 路 [File-target regression](../tests/ndk/test_windows_peer.py)
+[Native driver build and fixture packaging](native-rdma-storport-2026-11-29.md) · [File-target regression](../tests/ndk/test_windows_peer.py)

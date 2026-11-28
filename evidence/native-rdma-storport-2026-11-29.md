@@ -47,7 +47,9 @@ The local test archive includes the configuration script. When packaging from so
 - Run `src\run_wire.ps1 -Suite ndk` for the portable C and C++ tests. They cover controller-ready timeout, fatal status, queue limits, authentication-required rejection, malformed completions, CQ ordering and encoding an LBA above 32 bits.
 - On two Linux hosts with compatible RDMA links, use a **disposable** 16 MiB, 4 KiB-LBA export on port 4497. The dedicated regression client expects subsystem `nqn.2026-11.test:native-ndk-9197`, host `nqn.2026-11.test:ndk-host-9197` and NSID 1. Build with `gcc -std=gnu11 -O2 -Wall -Wextra -Werror linux/rdma_host_interop.c -lrdmacm -libverbs -o interop`. Running `./interop TARGET_IPV4 --write-scratch` writes 64 KiB at byte offset 65536. [Interop test](../linux/rdma_host_interop.c)
 
-## Local test package
+## Local 0.1.0.2 test package
+
+For the 0.1.0.3 package used on the physical Windows adapter, see the [ConnectX-3 Pro results](native-rdma-connectx3-2026-11-29.md).
 
 Version `0.1.0.2`. The native x64 zip contains its SYS, INF, signed catalog, public test certificate and PowerShell configuration helper. Its catalog and embedded signature were checked in the isolated test environment. Local builds signed with a different certificate will have different hashes.
 
