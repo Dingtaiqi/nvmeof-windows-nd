@@ -16,11 +16,17 @@ Windows 11 Pro for Workstations (build 26200) enumerated an 80 MiB F5 file expor
 
 ## Filesystem and recovery
 
-The workstation bugchecked during the filesystem phase. Sector 1 of the backing file contained zeros after reboot. The physical run therefore establishes raw block I/O only. An earlier dump and the filesystem-phase dump both locate an integer divide exception at offset `0x5cdf` in the previously installed TCP miniport `nvmeofnd2.sys`. The older installed binary had SHA-256 `fec3c8ba35efd2eae22cb2a4cc930fea23ef43df211276037281b7614070cec8`.
+The workstation bugchecked during the filesystem phase. Sector 1 of the backing file contained zeros after reboot. This first physical run therefore establishes raw block I/O only. An earlier dump and the filesystem-phase dump both locate an integer divide exception at offset `0x5cdf` in the previously installed TCP miniport `nvmeofnd2.sys`. The older installed binary had SHA-256 `fec3c8ba35efd2eae22cb2a4cc930fea23ef43df211276037281b7614070cec8`.
 
-After removal of the native RDMA device and package, an attempt to disable the old TCP devices online caused a second bugcheck, `0xCE`. The fault address fell within the unloaded TCP driver's image range. After restart the pre-existing TCP disk returned under its original volume identifier. Physical NTFS, automatic reconnect, independent physical hosts, and Windows RNIC to a Linux target remain open.
+After removal of the native RDMA device and package, an attempt to disable the old TCP devices online caused a second bugcheck, `0xCE`. The fault address fell within the unloaded TCP driver's image range. After restart the pre-existing TCP disk returned under its original volume identifier. A physical retest after updating the TCP driver completed NTFS and target-process restart recovery (below). Separate physical hosts, cable-loss recovery and a Windows RNIC to Linux target remain open.
 
 On a separate Windows Server 2025 test VM, the updated fixture verified a 128 KiB FUA write, Flush, readback, malformed completion recovery and a flushed NTFS file. Both checksums after recovery matched their originals. In a second configuration the guest mapped an 80 MiB scratch file on another Windows host using the software test transport. The target independently extracted the 128 KiB NTFS file. Restarting the F5 process caused one successful controller reopen, preserved the disk UniqueId and restored the same file at `T:\native-peer.bin` with SHA-256 `0669c1117292bd88f6d41e3f88880bbce193e871b79dad85f149e349e60ede82`. [Guest transcripts](native-rdma-connectx3-fixture-2026-11-29.txt)
+
+## Packaged driver on physical hardware
+
+After the [workstation TCP upgrade](windows-tcp-upgrade-2026-11-29.md), the signed 0.1.0.3 RDMA driver listed below mapped a fresh 80 MiB file on the same two ports. Disk 6 had UniqueId `NVMeoFNDAE8C77E80D7B868EA70A701C95F9E8E0`. The seed read, 128 KiB FUA write, independent target read before Flush, Flush and host readback passed. Windows initialized GPT on this disposable disk, formatted NTFS and flushed `T:\native-peer.bin`. Its SHA-256 was `0669c1117292bd88f6d41e3f88880bbce193e871b79dad85f149e349e60ede82`.
+
+After the disk was taken offline, F5 was stopped and restarted on the same image. The native driver recorded one automatic reopen with status 0. Windows brought the same disk online again and read the same NTFS file and SHA-256. The vendor provider again reported capacity 148, receive queue size 32 and one inbound read. Port counters advanced during the run. After F5 stopped, GPT header and entry-array CRCs on the backing image verified. An independent NTFS reader extracted the 131,072-byte file directly from the image and returned the same SHA-256. [Recorded physical results](native-rdma-connectx3-2026-11-29.txt)
 
 ## Build identification
 

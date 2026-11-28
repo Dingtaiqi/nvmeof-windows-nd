@@ -10,7 +10,7 @@
 |---|---|
 | NVMe/TCP · 原生 StorPort 微型端口（`nvmeofnd2.sys`） | Windows Server 2025 映射了 Linux 导出的 2 TiB + 32 MiB 命名空间，重启后自动恢复 NTFS 盘符。Windows 和 Linux 分别读取了位于 2 TiB 以上分区的同一文件，校验一致。测试还覆盖目标延迟上线和 6 次适配器停用、启用。[内核验证记录](evidence/windows-kernel-parity-2026-11-29.md) · [1.0.3.1 真机升级与原盘校验](evidence/windows-tcp-upgrade-2026-11-29.md) |
 | NVMe/RDMA · 原生 StorPort 微型端口（`nvmeofrdma.sys`） | 在 ConnectX-3 Pro 双口物理回环上，Windows 已映射 F5 导出的 80 MiB 磁盘，通过 128 KiB FUA 写入、Flush 和读回校验。共用的主机协议代码也通过 Soft-RoCE 与 Linux nvmet-rdma 实际读写。Windows 物理直连 Linux 的整链路待验。[原生驱动真机记录](evidence/native-rdma-connectx3-2026-11-29.md) · [构建、实测与真机步骤](evidence/native-rdma-storport-2026-11-29.md) |
-| Windows → Windows · 原生 StorPort 接入 F5 目标端 | Windows Server 2025 在另一台 Windows 导出的文件盘上挂载了位于 2 TiB 以上的 NTFS 分区。通过软件 NDK 提供程序验证了 FUA、目标端独立校验和重连时的磁盘身份检查。单卡双口回环已验证块读写。真机 NTFS、重连和跨主机物理直连仍待实测。[双机结果和连接步骤](evidence/windows-to-windows-rdma-2026-11-29.md) |
+| Windows → Windows · 原生 StorPort 接入 F5 目标端 | Windows Server 2025 在另一台 Windows 导出的文件盘上挂载了位于 2 TiB 以上的 NTFS 分区。通过软件 NDK 提供程序验证了 FUA、目标端独立校验和重连时的磁盘身份检查。单卡双口物理回环上已挂载 NTFS。重启 F5 后，Windows 自动找回了同一块盘，原文件校验一致。跨主机物理直连仍待实测。[双机结果和连接步骤](evidence/windows-to-windows-rdma-2026-11-29.md) |
 | NVMe/RDMA · 用户态 NetworkDirect（F5） | 有与 Linux 对端双向互操作的硬件测试记录。Windows 上的两端 F5 经 ConnectX‑3 Pro 双口物理回环完成了 64 MiB 文件写入、Flush 和独立读回校验。[网卡计数和校验值](evidence/connectx3-windows-loopback-2026-11-29.txt)通过 iSCSI 桥，Windows 自带的 iSCSI 发起端曾将一块 1 TB Linux SSD 以只读方式挂载。[互操作手册](INTEROP_F5.md) · [实盘记录](EVIDENCE-1TB.md) |
 | NVMe/RDMA · StorPort 模拟驱动（`nvmeofrdsim.sys`） | Windows Server 2025 客机挂载了 48 MiB 内存盘，验证了 NTFS 读写、Flush、FUA、部分完成和模拟故障恢复。目标端位于客机内核内存中。原生 StorPort 经 RDMA 网卡访问远端 Linux 命名空间仍待验证。[测试步骤与结果](evidence/rdma-storport-sim.md) |
 
