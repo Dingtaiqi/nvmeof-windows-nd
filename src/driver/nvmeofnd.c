@@ -158,6 +158,8 @@
 #endif
 #endif
 
+// Logging is best effort. A busy formatter or publisher never blocks storage I/O.
+static volatile LONG g_logBusy;
 static char   g_log[6144];
 static size_t g_logLen = 0;
 static ULONG  g_logDropped = 0;
@@ -212,6 +214,7 @@ static VOID NvmeofndLogF(const char* fmt, ...)
 {
     va_list ap;
 
+    if (InterlockedCompareExchange(&g_logBusy, 1, 0) != 0) return;
     va_start(ap, fmt);
     for (const char* p = fmt; *p != 0; p++) {
         int width = 0, longs = 0;
@@ -266,6 +269,7 @@ static VOID NvmeofndLogF(const char* fmt, ...)
     }
     va_end(ap);
     NvmeofndLogRaw("\r\n", 2);
+    InterlockedExchange(&g_logBusy, 0);
 }
 
 static VOID NvmeofndWriteValue(PCWSTR name, ULONG value)
@@ -298,13 +302,13 @@ static VOID NvmeofndLogFlush(void)
     ULONG disp = 0;
     ULONG i;
 
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || g_logLen == 0) {
-        return;
-    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        InterlockedCompareExchange(&g_logBusy, 1, 0) != 0) return;
+    if (g_logLen == 0) goto done;
     RtlInitUnicodeString(&keyName, NVMEOFND_REG_KEY);
     InitializeObjectAttributes(&oa, &keyName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     if (!NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, 0, &disp))) {
-        return;
+        goto done;
     }
     for (i = 0; i < (ULONG)g_logLen; i++) {
         g_logW[i] = (WCHAR)(UCHAR)g_log[i];       // every byte the formatter emits is ASCII
@@ -317,6 +321,8 @@ static VOID NvmeofndLogFlush(void)
         ZwSetValueKey(key, &valueName, 0, REG_DWORD, &g_logDropped, sizeof(g_logDropped));
     }
     ZwClose(key);
+done:
+    InterlockedExchange(&g_logBusy, 0);
 }
 
 // One DWORD per interesting fact, so a human does not have to grep the log for
@@ -438,6 +444,9 @@ typedef struct _NVMEOFND_EXTENSION {
 static const WSK_CLIENT_DISPATCH g_wskDispatch = {MAKE_WSK_VERSION(1, 0), 0, NULL};
 #else
 static PVOID volatile g_simOwner;
+#endif
+#if !defined(NVMEOFND_RDMA_NATIVE) && !defined(NVMEOFND_RDMA_SIM)
+static PVOID volatile g_legacyTcpOwner;
 #endif
 static HW_FREE_ADAPTER_RESOURCES NvmeofndFreeAdapter;
 static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb, PVOID Conn);
@@ -777,6 +786,11 @@ static NTSTATUS NvmeofndConnect(PNVMEOFND_ENGINE Eng, BOOLEAN Reopening)
 #ifdef NVMEOFND_RDMA_NATIVE
     if (!standard) return STATUS_DEVICE_NOT_READY;
     Eng->Nsid = target.nsid;
+#else
+    // Every legacy adapter addresses the same loopback file and SCSI identity.
+    // A duplicate root devnode must not publish a second path to that volume.
+    if (!standard && InterlockedCompareExchangePointer(&g_legacyTcpOwner, Eng, NULL) != NULL)
+        return STATUS_DEVICE_BUSY;
 #endif
     if (!Eng->Registered) {
         Eng->Client.Dispatch = &g_wskDispatch;
@@ -1122,29 +1136,14 @@ static BOOLEAN NvmeofndPrepareRw(PNVMEOFND_ENGINE Eng, PVOID Ext, PSCSI_REQUEST_
  * worker picking it up (queue wait + thread wake), and how long the worker
  * spends on the whole command.  Averaged over 64 SRBs, one log line plus two
  * registry DWORDs (nvmeofnd_phA_us / nvmeofnd_phCmd_us). */
-static ULONGLONG g_ndFreq = 0;
-static ULONGLONG g_pmA, g_pmCmd;
-static ULONG     g_pmN;
+enum { NvmeofndPhaseSamples = 64 };
 
-static ULONGLONG NvmeofndQpcNow(VOID)
+static ULONGLONG NvmeofndQpcUs(ULONGLONG from, ULONGLONG to, ULONGLONG frequency)
 {
-    LARGE_INTEGER now;
-
-    if (g_ndFreq == 0) {
-        LARGE_INTEGER f;
-        (void)KeQueryPerformanceCounter(&f);
-        g_ndFreq = (ULONGLONG)f.QuadPart;
-    }
-    now = KeQueryPerformanceCounter(NULL);
-    return (ULONGLONG)now.QuadPart;
-}
-
-static ULONGLONG NvmeofndQpcUs(ULONGLONG from, ULONGLONG to)
-{
-    if (g_ndFreq == 0 || to < from) {
+    if (frequency == 0 || to < from) {
         return 0;
     }
-    return ((to - from) * 1000000ULL) / g_ndFreq;
+    return ((to - from) * 1000000ULL) / frequency;
 }
 
 typedef struct _NVMEOFND_IO_RUN {
@@ -1264,7 +1263,12 @@ static VOID NvmeofndWorker(PVOID Context)
 {
     PNVMEOFND_WORKER_CTX w = (PNVMEOFND_WORKER_CTX)Context;
     PNVMEOFND_ENGINE eng = w->Eng;
+    LARGE_INTEGER frequency;
+    ULONGLONG queueUs = 0, commandUs = 0;
+    ULONG samples = 0;
 
+    // Each worker owns its sample window until it publishes both averages.
+    (void)KeQueryPerformanceCounter(&frequency);
     for (;;) {
         LARGE_INTEGER t;
         KIRQL irql;
@@ -1425,22 +1429,23 @@ static VOID NvmeofndWorker(PVOID Context)
                 // NEVER under the spinlock: completion can call back into HwStartIo
                 // (StorPort may start the next request from here), and that path
                 // takes this same lock.
-                ULONGLONG t0 = NvmeofndQpcNow();
+                ULONGLONG t0 = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
                 ULONGLONG t1;
 
                 NvmeofndProcessOne(eng, s.Ext, s.Srb, conn);
-                t1 = NvmeofndQpcNow();
-                g_pmA += NvmeofndQpcUs(s.Stamp, t0);
-                g_pmCmd += NvmeofndQpcUs(t0, t1);
-                if (++g_pmN >= 64) {
+                t1 = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+                queueUs += NvmeofndQpcUs(s.Stamp, t0, (ULONGLONG)frequency.QuadPart);
+                commandUs += NvmeofndQpcUs(t0, t1, (ULONGLONG)frequency.QuadPart);
+                if (++samples == NvmeofndPhaseSamples) {
+                    ULONG avgQueueUs = (ULONG)(queueUs / NvmeofndPhaseSamples);
+                    ULONG avgCommandUs = (ULONG)(commandUs / NvmeofndPhaseSamples);
                     NvmeofndLogF("phase miniport n=%u: A(startio->worker)=%u us"
                                  "  cmd(worker whole)=%u us",
-                                 g_pmN, (unsigned)(g_pmA / g_pmN),
-                                 (unsigned)(g_pmCmd / g_pmN));
-                    NvmeofndTrace(L"nvmeofnd_phA_us", (ULONG)(g_pmA / g_pmN));
-                    NvmeofndTrace(L"nvmeofnd_phCmd_us", (ULONG)(g_pmCmd / g_pmN));
-                    g_pmA = g_pmCmd = 0;
-                    g_pmN = 0;
+                                 samples, avgQueueUs, avgCommandUs);
+                    NvmeofndTrace(L"nvmeofnd_phA_us", avgQueueUs);
+                    NvmeofndTrace(L"nvmeofnd_phCmd_us", avgCommandUs);
+                    queueUs = commandUs = 0;
+                    samples = 0;
                 }
             }
         }
@@ -2395,6 +2400,9 @@ static VOID NvmeofndReleaseEngine(PNVMEOFND_ENGINE eng)
 #else
     if (eng->Captured) WskReleaseProviderNPI(&eng->Registration);
     if (eng->Registered) WskDeregister(&eng->Registration);
+#ifndef NVMEOFND_RDMA_NATIVE
+    InterlockedCompareExchangePointer(&g_legacyTcpOwner, NULL, eng);
+#endif
 #endif
     if (eng->MergeBuffer) ExFreePoolWithTag(eng->MergeBuffer, NVMEOFND_TAG);
     if (eng->IdBuf) ExFreePoolWithTag(eng->IdBuf, NVMEOFND_TAG);

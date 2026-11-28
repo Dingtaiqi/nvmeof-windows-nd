@@ -32,7 +32,7 @@ Class       = HDC
 ClassGuid   = {4D36E96A-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
 CatalogFile = nvmeofndi2.cat
-DriverVer   = 11/28/2026,1.0.3.0
+DriverVer   = 11/29/2026,1.0.3.1
 PnpLockdown = 1
 
 [Manufacturer]
