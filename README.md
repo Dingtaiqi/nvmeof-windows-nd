@@ -1,43 +1,22 @@
-# NVMe-oF over RDMA on Windows — a from-scratch NetworkDirect stack
+# NVMe over Fabrics for Windows
 
 **English** | [中文](README.zh-CN.md)
 
-NVMe-oF/RDMA implemented on Windows against the **NetworkDirect (NDSPI)** API: fabrics
-commands, 64-byte capsules, keyed SGL/STag, RDMA Read/Write, memory registration, and one
-queue pair per I/O queue. **Both ends — initiator and target — are this repository's own
-code.** No third-party NVMe-oF implementation is used anywhere.
+This project implements a Windows StorPort initiator for NVMe/TCP and a user-mode NetworkDirect initiator and target for NVMe/RDMA. The native kernel RDMA path is experimental.
 
-> **Standard NVMe/TCP (2026-11-28).** The Windows x64 StorPort miniport connects
-> to stock Linux nvmet-tcp and exposes the remote namespace as a Windows disk.
-> The [Linux/Windows lab results and runbook](evidence/nvmetcp-perf-2026-11-28.md)
-> cover the test-signed build, data verification and matched direct-I/O measurements.
->
-> **Loopback status (2026-10-21).** The active path on this machine is the **kernel
-> NVMe/TCP** stack (`nvmeofnd2.sys` miniport + the user-mode `nvmeof_tcp.exe` target):
-> `Z:` is a 256 MiB NVMe/TCP volume, 8 queues, 512 KiB commands, ~223 MB/s aggregate on
-> loopback, and `tools/verify_after_reboot.ps1` passes with 0 failures. The RDMA/ND stack
-> described below is blocked on hardware here (the mlx4/WinOF-5.50 NDK provider fails under
-> the hypervisor with `0xC0010011`; a ConnectX-4 is on order), so its acceptance table is
-> the state as of 2026-10-05. Day-to-day status, measurements and rules live in
-> **[KERNEL-NVMEOF-STATUS.md](KERNEL-NVMEOF-STATUS.md)**.
+## Transport and disk support
 
-Two things this gets you that Windows does not have on its own:
+| Windows path | What has been verified |
+|---|---|
+| NVMe/TCP · native StorPort miniport (`nvmeofnd2.sys`) | A test-signed x64 build connected to stock Linux `nvmet-tcp`. Windows mounted the remote namespace as NTFS `W:`, wrote and flushed a 32 MiB file, and Linux independently verified its SHA-256. After an ordinary reboot the test VM reported Code 10. Re-enabling the adapter once networking was ready restored the drive letter and file. [Drive mapping](evidence/nvmerdma-and-volume-2026-11-28.md) |
+| NVMe/RDMA · user-mode NetworkDirect (F5) | Hardware interop was recorded in both directions with a Linux peer. Through the iSCSI bridge, the Windows built-in iSCSI initiator mounted a 1 TB Linux SSD read-only. [Interop runbook](INTEROP_F5.md) · [Disk evidence](EVIDENCE-1TB.md) |
+| NVMe/RDMA · StorPort simulator (`nvmeofrdsim.sys`) | A Windows Server 2025 guest mounted a 48 MiB RAM namespace. Tests verified NTFS I/O, Flush, FUA, partial completions and recovery after simulated faults. The endpoint runs in guest kernel memory. Native StorPort I/O through an RDMA NIC to a remote Linux namespace remains unverified. [Test procedure and results](evidence/rdma-storport-sim.md) |
 
-1. **A working NVMe-oF initiator on a client SKU.** Windows Server ships one; client
-   editions do not, and no user-mode process can inject a volume into the storage stack.
-2. **A remote disk as a real drive letter anyway** — via a user-mode **iSCSI target** that
-   bridges Windows' built-in iSCSI initiator into this NVMe-oF stack. Measured end to end
-   by mounting a **real 1 TB Linux NVMe SSD as `E:`** on Windows, read-only, with the
-   drive's own SMART counters proving that not a single write reached it.
+The TCP benchmarks compare specific Windows and Linux workloads on the same lab topology. Native Windows kernel RDMA throughput and latency against Linux remain unmeasured. These results describe project tests. The project makes no claim of Microsoft driver certification or NVM Express conformance certification. [TCP benchmark conditions and results](evidence/nvmetcp-perf-2026-11-28.md)
 
-Start with the conclusions, not the code: **[DESIGN.md](DESIGN.md)** is the design and
-measurement log (§8 is a section-by-section record of what broke and why), and
-**[INTEROP_F5.md](INTEROP_F5.md)** is the runbook for using a separate Linux machine as an
-independent peer. The deep docs are in Chinese; this file is the English entry point.
+## User-mode RDMA interop results
 
----
-
-## Status
+The table covers the F-series NetworkDirect tests and iSCSI bridge. The 1 TB disk and the throughput figures refer to those paths. [Design and measurement log](DESIGN.md)
 
 | # | Acceptance item | Result |
 |---|---|---|
@@ -46,61 +25,24 @@ independent peer. The deep docs are in Chinese; this file is the English entry p
 | 3 | Write-then-read is byte-identical | ✅ F3 |
 | 4 | Error paths are bounded (peer disappears, both directions) | ✅ F3 / F6 / F7 |
 | 5 | **Our host ↔ Linux `nvmet`** | ✅ `initiator failures: 0` (36 checks): byte-identical WRITE/READ, a 32-deep in-flight pipeline, and **4 I/O queues each running a command concurrently** (DESIGN §8.46, §8.49) |
-| 6 | Throughput vs a raw RDMA baseline | ✅ **1.81 GB/s** best (1722 MiB/s write, 8 in flight, 256 KiB commands) = **61%** of a freshly measured raw ceiling — the official NetworkDirect tools (same ND provider, same card, one QP, 10 s per size) do **2.97 GB/s = 59% of the 40G line rate**, and 2.42 GB/s at 8 MiB where the source buffer stops fitting in cache. Read the numbers with their conditions: 3 runs of each config give 1.45–1.60 GB/s mean, so this bridge's NVMe-oF layer costs roughly half the link, not 48% of a stale 2.53 GB/s figure (DESIGN §8.67, supersedes §8.16). At depth 1, synchronous per-command target logging limited the 48 MiB serial read to **4.9 MiB/s**. The same run with target stdout sent to `NUL` reached **255.3 MiB/s** (DESIGN §8.68(0)) |
+| 6 | User-mode RDMA write throughput | F4 used two directly connected 40 Gb/s ports on one Windows host, one I/O queue and eight commands in flight. At 1 MiB, the three runs measured **1,722 / 1,552 / 1,531 MiB/s**. At 256 KiB, the mean was **1,508 MiB/s**. The raw NetworkDirect write benchmark at 256 KiB measured 2.97 GB/s on the same ports (DESIGN §8.67). |
 | 7 | **Our target ↔ Linux `nvme-cli`** | ✅ `nvme connect` rc=0, `nvme list` shows `NDVMEOF0000000000001`, 128 blocks written → flush → read back, `cmp` byte-identical; the host builds **8 I/O queues** and spreads commands over **6** of them (DESIGN §8.46, §8.49) |
 | 8 | **In-band DH-HMAC-CHAP authentication** | ✅ Both directions against a real Linux peer: a Linux host authenticates to our target with `nvme connect -S <key>` (kernel log `qid 0: authenticated with hash hmac(sha256) dhgroup ffdhe2048`; one-way and **bidirectional** both move data; a wrong key is refused; `authRefused=0`), and our host authenticates to an **authentication-requiring `nvmet`** (`Success2 sent (the controller's own response verified)`) (DESIGN §8.51, §8.52) |
 | 9 | **A 1 TB real disk on Windows as an active drive** | ✅ Linux `/dev/nvme1n1` (CT1000P3PSSD8, 1953525168 × 512 B = 931.51 GiB) appears as `Get-Disk` #3, **Online**, GPT, NTFS `E:` readable; two byte-exact cross-checks against the Linux side; **zero writes** (DESIGN §8.55, §8.56, [EVIDENCE-1TB.md](EVIDENCE-1TB.md)) |
-| 10 | **Sustained streaming** | ⚠️ Reads through the whole Windows path: **79 MB/s at queue depth 1** (64 KiB blocks, single synchronous reader — 0.755 ms per command, of which 0.635 ms is the Data-In socket write and 0.115 ms NVMe staging) rising to **230.6 MB/s with 8 concurrent readers**; 1 MiB reads reach **119.7 MB/s** at depth 1 (Windows escalates the CDB to 256 KiB, so one command is one 256 KiB NVMe read plus four Data-In PDUs — DESIGN §8.59). **Quote a bridge number only with its queue depth**: the earlier "73–102 MB/s" was the single-threaded fixture, not a ceiling. The per-command cost is the **initiator's** Data-In path, not this bridge: sending it 64 KiB measures 669 µs against 306 µs to receive the same 64 KiB from it, and two target-side optimizations (BHS+data in one `WSASend`, 1 MiB socket buffers) both measured as no-ops (§8.61). Zero errors throughout; data-path tracing is off by default because it costs ~20x — turn it on with `-iscsitrace` when debugging, or use `-iscsitime` for per-command timing. Bare stack: **1230 / 1179 MiB/s** (write/read, 20 rounds). **Writes through the bridge work at any size, including a 4 MiB write as a session's *first* write**, byte-exact through three independent witnesses — the initiator's read-back, the backend's namespace file after an explicit SYNCHRONIZE CACHE → NVMe FLUSH, and the PDU trace. Measured with the burst sizes tuned (see *Tuning the Windows side*): **4 MiB read 75–82 MB/s, 4 MiB write 69 ms, 16 MiB write 275 ms (61 MB/s)**, all byte-exact. Before that tuning the same bridge did 11.9 MB/s on a 4 MiB read, because Windows' initiator issues 256 KiB commands and charges a fixed ~16–20 ms per command and per Data-Out PDU (DESIGN §8.68). That is the current ceiling: not the fabric (2.97 GB/s idle), not the RDMA stack (1.5–1.8 GB/s pipelined), and not this bridge (it answers in 207 µs median and sits idle ≥94% of the time even with 8 concurrent readers). The bridge is read-only by default (a refused write drains the burst first, so the session survives), so the 1 TB result above is unaffected |
+| 10 | Sustained I/O through the iSCSI bridge | 64 KiB reads measured **79 MB/s** with one synchronous reader and **230.6 MB/s** with eight readers. On the 48 MiB test namespace, after tuning the iSCSI burst sizes, a 4 MiB read measured **75–82 MB/s** at QD1 and a 16 MiB write took **275 ms**. Readback matched byte for byte (DESIGN §8.59, §8.68). |
 
 Items 5 and 7 are the only tests that can catch **both ends being wrong together** — and on
 their first real run they found **11 defects**, 7 of them cases where our two ends shared a
 misreading of the same field, while 8/8 self-tests had been green. **Self-consistency is not
 correctness.**
 
-The whole suite is one command — 11 of 11 suites, ~250 s:
+## Windows kernel driver tests
 
-```powershell
-cd <repo>\src
-.\run_all.ps1
-```
+The TCP runbook covers building and test-signing the x64 miniport, connecting to a scratch Linux namespace and verifying data. The simulator uses a separate build (`--rdma-sim`), INF and device ID. Its RAM namespace is recreated when the driver loads. [TCP runbook](evidence/nvmetcp-perf-2026-11-28.md) · [StorPort simulator](evidence/rdma-storport-sim.md)
 
-## The Windows kernel driver
+Earlier kernel probes exercised specific operations on a ConnectX-3 Pro. D0 completed a byte-verified 4 KiB NDK read. In a separate two-port test, connection setup completed and the first `NdkSend` stalled in the provider. D1 exercised Windows disk enumeration and NTFS on a RAM LUN. [D0 hardware read](DRIVER-D0.md) · [NDK loopback trace](evidence/NDK-LOOPBACK-2026-10-18.md) · [D1 RAM disk](DRIVER-D1.md)
 
-The user-mode stack above is the mature half of this project. The other half is a real
-Windows kernel driver, because a user-mode process cannot put a volume into the Windows
-storage stack — only a driver can, and that is what a drive letter in Explorer ultimately
-requires.
-
-| Stage | What it does | State |
-|---|---|---|
-| **D0** | Kernel driver that opens the NDK provider, registers a memory region and completes an **RDMA read against this hardware** | ✅ byte-identical, 4096 bytes |
-| **D1** | **StorPort miniport** presenting a virtual LUN, so Windows sees a real disk | ✅ `Disk 4 NVMeoFND RAM LUN 0001`, BusType Fibre Channel, GPT + NTFS, **drive letter `X:`** with files written and read back through the volume stack |
-| **D2** | The **NVMe-oF initiator in kernel mode**: adapter → PD → CQ → QP → connector → MR → registered region (rkey/lkey), all `STATUS_SUCCESS` | ✅ bring-up green and reproducible; the fabrics exchange is blocked on a live RDMA target |
-
-Three things from that work are worth knowing even if you never load the driver:
-
-- **A hypervisor blocks the Mellanox NDK provider.** With Hyper-V active, `NdkOpenAdapter`
-  returns `0xC0010011` and anything that reaches the connection path bugchecks with `0x139`
-  (`P1 = 0xa`, incorrect stack). With `bcdedit /set hypervisorlaunchtype off` the adapter
-  opens and the whole path behaves. The hypervisor takes over DMA remapping; a 2020 WinOF
-  driver on this card cannot establish itself underneath it. It blocks the **user-mode**
-  NetworkDirect API too, not just the kernel one.
-- **A failed RDMA connection must be closed, and the close callback takes one argument.**
-  `NDK_FN_CLOSE_COMPLETION` is `VOID (PVOID Context)` — no status — while
-  `NdkDeregisterMr` takes `(Context, Status)`. Using one two-parameter callback for both is
-  a type mismatch, and a connection attempt that fails leaves state inside `mlx4eth63` that
-  trips `KERNEL_SECURITY_CHECK_FAILURE` roughly **ninety seconds later**. That delay, and a
-  reported stack that cannot be unwound, is why those crashes resisted a minidump for so
-  long. See [TEARDOWN-FIX-PROVEN.md](TEARDOWN-FIX-PROVEN.md).
-- **A single HCA cannot connect to itself.** `NdkConnect` from `192.168.100.2` to
-  `192.168.100.2` — and the same with the user-mode initiator — is refused immediately with
-  `0xC0000236 ND_CONNECTION_REFUSED`, while the target never sees the request. A second
-  machine, or a second RDMA-capable port with its own address, is required.
-
-The recorded state of that work, including what is still open, is in
-[KERNEL-NVMEOF-STATUS.md](KERNEL-NVMEOF-STATUS.md) and
-[FACTS-2026-10-05-1200.md](FACTS-2026-10-05-1200.md).
-## What is implemented
+## User-mode RDMA and bridge features
 
 - **Fabrics**: Connect (with the private-data checks Linux performs), Property Get/Set,
   discovery log, Authentication Send/Receive.
@@ -119,8 +61,7 @@ The recorded state of that work, including what is still open, is in
 - **iSCSI bridge**: a minimal user-mode iSCSI target (login in three stages, SendTargets,
   NOP, Logout, Task Management, SCSI INQUIRY/VPD, TEST UNIT READY, REQUEST SENSE, MODE
   SENSE(6/10), READ CAPACITY(10/16), REPORT LUNS, READ/WRITE(10/16) via R2T, SYNCHRONIZE
-  CACHE), so Windows' built-in initiator can mount a namespace as a disk with no kernel
-  driver at all. A write too large for the command PDU is held as **state** (keyed by ITT,
+  CACHE), so Windows' built-in initiator can mount a namespace as a disk using the Windows iSCSI driver. A write too large for the command PDU is held as **state** (keyed by ITT,
   with 8 commands in flight) rather than waited for in a blocking read loop, so an initiator
   that answers an R2T with something else — or with nothing — no longer kills the session
   (DESIGN §8.64). Keep-alives go to the NVMe target's **admin** queue, where opcode 0x18
@@ -130,7 +71,7 @@ The recorded state of that work, including what is still open, is in
   never silent success) and then the process exits non-zero so a service restart can
   reconnect (§8.66).
 
-## The drive-letter path
+## Drive letters with the user-mode RDMA initiator
 
 ### Option A — iSCSI bridge (live block device, what the 1 TB demo uses)
 
@@ -142,7 +83,7 @@ to it over loopback.
 .\f5_interop.exe -initiator 192.168.100.5 4420 192.168.100.2 `
                  -subnqn nqn.2024-01.local.rdma:linux-nvmet -iscsi 3260
 
-# 2) Windows' built-in initiator logs in (no kernel driver involved)
+# 2) Windows' built-in initiator logs in (uses the Windows iSCSI driver)
 iscsicli AddTargetPortal 127.0.0.1 3260
 Connect-IscsiTarget -NodeAddress iqn.2024-01.com.nvmeof:bridge0 -IsPersistent $false
 
@@ -166,11 +107,9 @@ Measured on that path (DESIGN §8.56, [EVIDENCE-1TB.md](EVIDENCE-1TB.md)):
   set the NTFS dirty bit at LBA 651264 — and the bridge refused it: `WRITE … REFUSED
   (read-only bridge)` → `CHECK CONDITION` with 18 bytes of sense. A shell write attempt is
   refused by Windows itself: *"The media is write protected."*
-- **Read-only is a rail, not a default you hope for**: `-iscsirw` is off unless asked, MODE
-  SENSE reports the WP bit, and WRITE is refused at the SCSI layer. `nvmet` has no
-  read-only namespace attribute, so the host side is the only place this can be enforced.
+- In the 1 TB test, the bridge used its read-only default, reported the write-protect bit in MODE SENSE and refused WRITE at the SCSI layer.
 
-A pure-RDMA peer-to-peer path needs the peer on the same L2 as a RoCE port;
+The hardware test put the Linux peer and the Windows RoCE port on the same L2 network.
 `src/interop_link.ps1 -Action Up` builds that (it bridges one CX3 port into the LAN,
 moves the address and default route onto the bridge, lowers MTU to 1500/1024, verifies the
 LAN still works, and rolls back if it does not). `-Action Down` undoes all of it.
@@ -213,7 +152,7 @@ random file keeps its checksum across a remount.
 | `src/nvmeof_config.h`, `src/bridge.conf.example` | The bridge's configuration file: one command-line token per line, without the leading dash, comments and trailing comments included. The file supplies OPTIONS, the command line supplies the MODE and its (positional) addresses, and a flag given on the command line wins. `-checkconfig <path>` validates a file and exits without opening anything |
 | `src/run_fuzz.ps1` | The iSCSI wire fuzzer, built and run **twice**: 200k mutations under AddressSanitizer (the PDU builders, login text, the negotiation helpers, and the parked-write table driven as an operation sequence), then a second build with a deliberate read one byte past a heap buffer that ASAN **must** catch — if it does not, the suite fails, because a fuzzer that cannot fail looks exactly like one that is not looking. It found a real defect on its first run: a malformed `"12abc"` offer made the number-key negotiation hand back 12 bytes for FirstBurstLength/MaxRecvDataSegmentLength, where RFC 7143 §13.14 puts the floor at 512 (DESIGN §8.75) |
 | `src/run_iscsi.ps1` | The iSCSI layer's own tests with **no hardware and no NIC**: 4-byte padding, the BHS accessors, every PDU builder against exact bytes, login-text parsing, the negotiation rules (InitialR2T is OR, ImmediateData is AND, numbers take the smaller value), the R2T burst sizing that protects the backend's staging buffer, and the parked-write table. `-AllToolsets` compiles it with every MSVC toolset on the machine |
-| `src/hygiene.ps1` | The three repository-wide checks CI runs — SPDX headers on every source file, a UTF-8 BOM on every `.ps1`, no mojibake in the three docs — as a script, so the same code gates a push **and** a local run (`run_all.ps1` calls it). The rules used to live only in `ci.yml`, and a push then went red on a BOM its author had no way to check first |
+| `src/hygiene.ps1` | Checks SPDX headers, PowerShell file encoding and documentation encoding in local and manually dispatched CI runs. |
 | `src/tune_initiator.ps1` | Reads, applies or restores Windows' iSCSI initiator tuning (`MaxTransferLength` / `MaxBurstLength` / `MaxRecvDataSegmentLength`), and reloads the driver the way that actually works. `-Show` / `-Apply` / `-Restore` |
 | `src/interop_link.ps1` | Interop link: bridge + address/route move + MTU lowering, with automatic rollback |
 | `src/f5_session.ps1` | **Whole interop session** in one command: link → peer → direction A → discovery → direction B → report file; `-Auth` adds authentication |
@@ -226,12 +165,12 @@ random file keeps its checksum across a remount.
 | `ref/linux_nvme.h`, `ref/linux_nvme_rdma.h` | Reference copies of the Linux headers, for comparison only |
 | `linux/` | Peer-side scripts: `nvmet_setup.sh` (software RoCE `rxe` + optional `AUTH_KEY=`), `nvmet_teardown.sh`, `f5_linux_up.sh`, `f5_dirb_check.sh` (direction B), `f5_dirb_auth.sh` (direction B + auth), `f5_dirb_demo.sh`, `f5_nvmet_ref*.sh` (measure `nvmet` line by line as the specification), `f5_dsm_check.sh`, `lio_proxy.py` (byte tap in front of the LIO reference target) |
 
-## Build prerequisites
+## User-mode RDMA build prerequisites
 
 1. **Visual Studio** with the C++ desktop workload (its `VsDevCmd.bat` provides `cl.exe`).
 2. Microsoft's NetworkDirect package supplies `ndspi.h`, `ndsupport.h` and the x64
    `ndutil.lib`. Extract the package and pass its root to the F5 build from the repository
-   root. The script locates Visual Studio using `vswhere`. Running RDMA I/O also requires a
+   root. The script locates Visual Studio using `vswhere`. Running against a remote RDMA target also requires a
    provider with a usable local address. [NetworkDirect 2.0.1 on NuGet](https://www.nuget.org/packages/NetworkDirect/2.0.1)
 
    ```powershell
@@ -269,7 +208,7 @@ RAM namespace, writes and verifies 64 KiB, then opens a new session and reads it
 again. The exit code is zero on success. Testing a Windows provider or measuring
 link throughput requires a separate live run.
 
-All 11 suites in order, mutually isolated, ~6 minutes:
+With a working NetworkDirect provider and two connected RDMA ports, run all 14 suites.
 
 ```powershell
 cd <repo>\src
@@ -281,7 +220,7 @@ Individually: `run_xref.ps1`, `run_wire.ps1`, `run_auth.ps1`, `run_f1.ps1`, `run
 `run_stag.ps1`.
 
 `run_xref.ps1`, `run_wire.ps1`, `run_auth.ps1`, `run_iscsi.ps1` and `run_fuzz.ps1` need no NIC
-and no NetworkDirect SDK, which is why CI runs exactly those five (plus `hygiene.ps1`, the three
+and no NetworkDirect SDK, so the manual CI workflow runs them alongside the TCP wire tests and `hygiene.ps1` (the three
 repository-wide checks: SPDX headers, UTF-8 BOMs on every `.ps1`, and no mojibake in the docs —
 the same script `run_all.ps1` runs first). `run_fuzz.ps1` builds the wire fuzzer twice: once to
 fuzz 200k mutations under AddressSanitizer, and once with a deliberate out-of-bounds read that
@@ -289,8 +228,7 @@ the sanitizer **must** catch — if that second build passes, the suite fails, b
 that cannot find anything is indistinguishable from one that is not looking. `run_auth.ps1` builds
 `test_auth.cpp` — the DH-HMAC-CHAP primitives and protocol pieces against published vectors — and
 then hands the same exe to `run_authselftest.ps1`, which recomputes the Diffie-Hellman values with
-`System.Numerics.BigInteger` as an independent cross-check. The crypto is therefore verified on
-every push, not only on a machine with the whole stack installed. `run_iscsi.ps1` does the same
+`System.Numerics.BigInteger` as an independent cross-check. These checks run locally or through the manually dispatched CI workflow. `run_iscsi.ps1` does the same
 for the iSCSI layer: no target, no initiator, no RDMA — it drives the PDU builders, the login
 text, the negotiation rules and the parked-write table directly, so a change to any of them is
 caught before it can reach a session.
@@ -379,7 +317,7 @@ Three things worth knowing before you deploy it:
   clean `exiting (rc 0)`).
 
 
-## Which binary to use against a real host
+## Which RDMA binary to use with a remote host
 
 | Scenario | Use |
 |---|---|
@@ -389,10 +327,10 @@ Three things worth knowing before you deploy it:
 
 **F6's target is a lifecycle test double, not an interop target**: its host is strictly
 one-request-one-response, so it posts a single Receive and will drop capsules from a real
-pipelining host (DESIGN §8.41). F5's target has an 8-slot receive ring and delayed
+pipelining host (DESIGN §8.41). F5's target has a 32-slot receive ring and delayed
 completions and survives a queue depth of 32.
 
-## Interop with a real Linux host
+## User-mode RDMA interop with a Linux host
 
 ```powershell
 .\f5_session.ps1 -LaptopIp <peer> -LaptopUser <user>         # link → peer → direction A → discovery → direction B
@@ -449,40 +387,22 @@ drops the link.
 
 | File | Contents |
 |---|---|
-| [KERNEL-NVMEOF-STATUS.md](KERNEL-NVMEOF-STATUS.md) | **Start here for day-to-day state**: the kernel NVMe/TCP path (driver, target, `Z:` volume, measurements), the timeline and the rules learned the hard way |
+| [KERNEL-NVMEOF-STATUS.md](KERNEL-NVMEOF-STATUS.md) | Historical kernel bring-up and loopback measurements |
 | [DESIGN.md](DESIGN.md) | Design and measurement log; §8 is the defect-by-defect history |
 | [INTEROP_F5.md](INTEROP_F5.md) | How to use a separate Linux machine as an independent peer (link script, steps, rollback) |
 | [EVIDENCE-1TB.md](EVIDENCE-1TB.md) | Raw evidence for the 1 TB disk on Windows, including the teardown record |
 | [HYPERVISOR-WAS-THE-CAUSE.md](HYPERVISOR-WAS-THE-CAUSE.md) | Why the mlx4 NDK provider fails under the hypervisor (`0xC0010011`), and what that means for the RDMA route |
 | [DRIVER-D0.md](DRIVER-D0.md) | Preparation for the kernel-mode route (D0/D1): what is already proven about this machine (the WDK is installed, ndkpi.h and storport.h are present), what the probe must prove, how to build and load a driver here, and the risks in the order that decides whether the route exists at all |
 | [ROADMAP.md](ROADMAP.md) | What is still missing for a complete NVMe-oF, as a work plan: per-item scope, dependencies, effort estimate and — for every item — an acceptance criterion, plus milestones, the critical path and the decisions that change the ordering |
-| [COMMERCIAL.md](COMMERCIAL.md) | Commercial licensing (Apache-2.0 dual licensing) and license-compatibility notes |
 
 These are written in Chinese; `README.md` (this file) is the English entry point.
 
-## Hardware
+## Test hardware
 
-- A Windows machine with a RoCE-capable NIC. Measured here: ConnectX-3 Pro (HP 544+FLR-QSFP,
-  firmware 2.40.5000) with the WinOF ND provider.
-- Self-testing needs only that card's two ports cabled to each other.
-- Interop needs a **local** Linux peer — an ordinary machine with software RoCE (`rxe`) is
-  enough. A cloud server will not work: RoCE does not cross routers (see `INTEROP_F5.md`).
+TCP uses an ordinary IP network. F5 `-simconnect` runs in process, and the StorPort simulator runs in an x64 test-signing guest. Neither simulator requires an RDMA NIC. The recorded Windows hardware RDMA tests used a ConnectX-3 Pro with the WinOF NetworkDirect provider. The Linux interop setup used a local peer with software RoCE (`rxe`). [Lab topology](INTEROP_F5.md)
 
 ## License
 
-**Apache License 2.0** ([LICENSE](LICENSE)) - the verbatim official text, with the
-copyright in [NOTICE](NOTICE).
+Project code is licensed under Apache License 2.0. See the license text and copyright notice. [LICENSE](LICENSE) · [NOTICE](NOTICE)
 
-Apache 2.0 rather than a copyleft licence, and deliberately so. This is a Windows driver
-and protocol stack: it leans on WDK and NDIS sample material, on the NVMe and RDMA
-specifications' reference code, and on the surrounding ecosystem's conventions, all of
-which sit under Apache 2.0 or a compatible permissive licence. Its **explicit patent
-grant** is the clause that actually matters for an implementation of somebody else's
-protocol, and it permits commercial and closed-source use without a separate agreement.
-
-Material that is read for reference but never compiled or linked is listed in
-[THIRD-PARTY.md](THIRD-PARTY.md) with its own licence. Where that material is
-**GPL-2.0-only it is incompatible** with what this repository ships and stays
-reference-only.
-
-   copyleft license.
+Third-party materials retain their respective licenses. The Linux headers in `ref/` are inputs to the constant cross-check and are excluded from the driver build. [Third-party materials](THIRD-PARTY.md)

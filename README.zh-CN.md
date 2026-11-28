@@ -1,27 +1,18 @@
-# Windows 上的 NVMe-oF over RDMA（自研 NetworkDirect 栈）
+# Windows 上的 NVMe over Fabrics
 
 **中文** | [English](README.md)
 
-这个工程用**我们自己的 NetworkDirect/NDSPI 代码**在 Windows 上实现 NVMe-oF/RDMA
-传输：fabrics 命令、64 字节 capsule、keyed SGL/STag、RDMA Read/Write、
-内存注册、每个 I/O 队列独立 queue pair，**initiator 与 target 两端都是我们的代码**，
-没有使用任何第三方 NVMe-oF 实现。
+本项目提供 Windows 的 NVMe/TCP StorPort 发起端，以及基于 NetworkDirect 的用户态 NVMe/RDMA 发起端和目标端。原生内核 RDMA 路径仍处于实验阶段。
 
-> **标准 NVMe/TCP（2026-11-28）**。Windows x64 StorPort 微端口已能连接 Linux 自带的
-> nvmet-tcp，并将远端命名空间枚举为 Windows 磁盘。测试签名构建、数据校验和两端同拓扑基准
-> 见 [NVMe/TCP 实验记录与复测步骤](evidence/nvmetcp-perf-2026-11-28.md)。
->
-> **回环测试状态（2026-10-21）**：这台机器上实际可用的是**内核 NVMe/TCP** 路线
-> （`nvmeofnd2.sys` 微端口 + 用户态 `nvmeof_tcp.exe` target）：`Z:` 是 256 MiB 的
-> NVMe/TCP 卷，8 条队列、512 KiB 命令，回环聚合 ~223 MB/s，验收脚本 0 失败。
-> 下面的 RDMA/ND 路线受硬件限制（hypervisor 下 mlx4/WinOF-5.50 的 NDK 提供程序返回
-> `0xC0010011`，等 CX-4 到货），它的验收表是 2026-10-05 的状态。
-> 逐日状态、实测数据与规矩见 **[KERNEL-NVMEOF-STATUS.md](KERNEL-NVMEOF-STATUS.md)**。
+## 传输与磁盘支持
 
-先读结论再读代码：**[DESIGN.md](DESIGN.md)** 是设计与实测记录（§8 是逐条踩坑史），
-**[INTEROP_F5.md](INTEROP_F5.md)** 是"如何用一台 Linux 机器做独立对端"的操作手册。
+| Windows 访问路径 | 已验证的能力 |
+|---|---|
+| NVMe/TCP · 原生 StorPort 微型端口（`nvmeofnd2.sys`） | x64 测试签名驱动连接 Linux 自带的 `nvmet-tcp`，将远端命名空间挂为 NTFS `W:`。Windows 写入并刷新 32 MiB 文件，Linux 独立读取得到相同的 SHA-256。测试客机正常重启后出现过设备错误码 10，网络就绪后重新启用适配器，原盘符和文件均恢复。[盘符与校验记录](evidence/nvmerdma-and-volume-2026-11-28.md) |
+| NVMe/RDMA · 用户态 NetworkDirect（F5） | 有与 Linux 对端双向互操作的硬件测试记录。通过 iSCSI 桥，Windows 自带的 iSCSI 发起端曾将一块 1 TB Linux SSD 以只读方式挂载。[互操作手册](INTEROP_F5.md) · [实盘记录](EVIDENCE-1TB.md) |
+| NVMe/RDMA · StorPort 模拟驱动（`nvmeofrdsim.sys`） | Windows Server 2025 客机挂载了 48 MiB 内存盘，验证了 NTFS 读写、Flush、FUA、部分完成和模拟故障恢复。目标端位于客机内核内存中。原生 StorPort 经 RDMA 网卡访问远端 Linux 命名空间仍待验证。[测试步骤与结果](evidence/rdma-storport-sim.md) |
 
----
+TCP 性能记录给出了同一实验拓扑下 Windows 和 Linux 的分项结果。Windows 原生内核 RDMA 到 Linux 的吞吐与延迟尚无实测值。本文记录项目测试结果，项目未声称获得微软驱动认证或 NVM Express 规范符合性认证。[TCP 测试条件与结果](evidence/nvmetcp-perf-2026-11-28.md)
 
 ## 目录
 
@@ -46,7 +37,7 @@
 | `src/nvmeof_config.h`、`src/bridge.conf.example` | 桥的配置文件：一行一个命令行 token（不带前导横线），支持注释与行尾注释。**文件提供选项，命令行提供模式与它的位置参数地址**，命令行给了的开关优先。`-checkconfig <path>` 校验文件并退出，什么都不打开 |
 | `src/run_fuzz.ps1` | iSCSI wire fuzzer，**编两遍跑两遍**：一遍在 AddressSanitizer 下做 20 万次变异（PDU 构造器、login 文本、协商助手，以及按操作序列驱动的挂起写表），另一遍故意读堆缓冲区后一字节、**要求** ASAN 抓住；抓不到就判套件失败，因为"不会失败的 fuzzer"和"根本没在看"长得一模一样。它第一次跑就抓到真 bug：畸形报价 `"12abc"` 让数字键协商返回 12 字节，而 RFC 7143 §13.14 的下限是 512（DESIGN §8.75） |
 | `src/run_iscsi.ps1` | iSCSI 层自己的测试，**不需要硬件也不需要网卡**：4 字节 padding、BHS 取值器、每个 PDU 构造器对精确字节、login 文本解析、协商规则（InitialR2T 取 OR、ImmediateData 取 AND、数字键取小值）、保护后端 staging 缓冲的 R2T burst 尺寸、挂起写表。`-AllToolsets` 用机器上每个 MSVC 工具集各编一遍 |
-| `src/hygiene.ps1` | CI 的三条仓库级检查——每个源文件有 SPDX 头、每个 `.ps1` 有 UTF-8 BOM、三份文档无乱码——做成脚本，于是**同一份代码既门禁 push 也门禁本地全量**（`run_all.ps1` 第一项就是它）。这些规则原先只写在 `ci.yml` 里，结果一次 push 因为 BOM 变红，而写它的人当时没有任何办法先自查 |
+| `src/hygiene.ps1` | 检查 SPDX 文件头、PowerShell 文件编码和文档编码，本地测试与手动触发的 CI 共用此脚本。 |
 | `src/tune_initiator.ps1` | 读 / 应用 / 还原 Windows iSCSI initiator 的调优（`MaxTransferLength` / `MaxBurstLength` / `MaxRecvDataSegmentLength`），并用**真正有效**的方式重载驱动。`-Show` / `-Apply` / `-Restore` |
 | `src/nvmeof_iscsi.h`、`src/nvmeof_iscsi_pending.h` | **用户态 iSCSI target**：三段式 login、SendTargets、NOP/Logout/TaskMgmt、SCSI 命令集（INQUIRY/VPD、MODE SENSE、READ CAPACITY、REPORT LUNS、READ/WRITE(10/16) 走 R2T、SYNCHRONIZE CACHE）。每连接一个对象一个线程，backend（一条队列对）用互斥量串行。装不进命令 PDU 的写按 ITT 挂起成状态（`PendingWrite`，窗口 8），不是在 `handleScsi()` 里阻塞等 Data-Out；挂起表有三条规则：**一个 ITT 一条**（重复的回 CHECK CONDITION `0x0B/0x00`）、**表按命令窗口有界**（超了回 `0x04/0x44`）、**60 s 没有任何 Data-Out 就结束会话**——比 initiator 自己的 60 s request hold 加 15 s SRB 超时更长，所以只会打在真的消失了的对端上（DESIGN §8.72） |
 | `src/tools_bridge_status.ps1` | 读正在运行的桥写出的状态文件（`-statusfile`，`install.ps1` 默认已传），并给出监控友好的退出码：0 新鲜、2 缺文件、**3 陈旧**（文件停止更新 —— 进程死了或卡住了，提示里说清怎么区分）、4 不可解析。它存在的原因就是桥自己的日志在服务运行时被占用读不了 |
@@ -60,12 +51,12 @@
 | `ref/linux_nvme.h`、`ref/linux_nvme_rdma.h` | 参考副本，供上面对比与查证 |
 | `linux/` | 对端脚本：`nvmet_setup.sh`（含 rxe 软件 RoCE 与可选 `AUTH_KEY=` 认证）、`f5_linux_up.sh`、`nvmet_teardown.sh`、`f5_dirb_check.sh`（方向 B）、`f5_dirb_auth.sh`（方向 B + 认证）、`f5_dirb_demo.sh`（宽扫描 + 持久化演示）、`f5_nvmet_ref*.sh`（把 nvmet 当规格逐行量参考答案）、`f5_dsm_check.sh`（DSM 的 AD 位到底在哪） |
 
-## 前置条件（要自己编译的话）
+## 用户态 RDMA 编译环境
 
 1. **Visual Studio**（含 C++ 桌面工作负载，用它的 `VsDevCmd.bat` 提供 `cl.exe`）。
 2. 微软的 NetworkDirect 包提供 `ndspi.h`、`ndsupport.h` 和 x64 的 `ndutil.lib`。
    解压后，在仓库根目录执行下面的命令，传入实际解压目录。F5 编译脚本会通过
-   `vswhere` 查找 Visual Studio。运行 RDMA 读写还需要提供程序报告可用的本机地址。
+   `vswhere` 查找 Visual Studio。连接远端 RDMA 目标还需要提供程序报告可用的本机地址。
    [微软 NetworkDirect 2.0.1 下载页](https://www.nuget.org/packages/NetworkDirect/2.0.1)
 
    ```powershell
@@ -99,7 +90,7 @@ NetworkDirect 连接器、队列对和完成队列，NVMe 命令由 F5 的发起
 测试连接管理队列和 I/O 队列，识别内存盘，写入 64 KiB，执行 Flush 并校验读回数据，
 再新建会话读回同一段数据。退出码 0 表示通过。Windows 提供程序兼容性和链路性能需要另行实测。
 
-一次跑全部（约 6 分钟，按顺序执行、互相不干扰）：
+在装有可用 NetworkDirect 提供程序且具备两个已连接 RDMA 端口的机器上，可运行全部 14 套测试。
 
 ```powershell
 cd <仓库>\src
@@ -111,8 +102,7 @@ cd <仓库>\src
 `run_stag.ps1`。
 
 `run_xref.ps1`、`run_wire.ps1`、`run_auth.ps1`、`run_iscsi.ps1` 和 `run_fuzz.ps1` 不需要网卡也不需要
-NetworkDirect SDK，所以 CI 跑的正是这五套（外加 `hygiene.ps1` 这三条仓库级检查：SPDX 头、
-每个 `.ps1` 的 UTF-8 BOM、三份文档无乱码——它也是 `run_all.ps1` 的第一项）。
+NetworkDirect SDK。手动触发的 CI 会运行这五套、TCP 报文测试和 `hygiene.ps1`。
 `run_iscsi.ps1` 把 iSCSI 层按同样方式钉住：没有 target、没有 initiator、
 没有 RDMA，直接驱动 PDU 构造器、login 文本、协商规则与挂起写表。
 `run_fuzz.ps1` 把 wire fuzzer **编两遍**：一遍在 AddressSanitizer 下跑 20 万次变异，另一遍故意越界读
@@ -122,7 +112,7 @@ NetworkDirect SDK，所以 CI 跑的正是这五套（外加 `hygiene.ps1` 这�
 每套的规则都一样：**删掉旧 exe → 看编译退出码 → 比对源码与头文件时间戳**，
 绝不运行"看起来还在"的旧二进制（这条是从一次真实事故里来的，见 DESIGN §8.6）。
 
-## 要接真实 host 时用哪个二进制
+## 与远端主机互操作的用户态 RDMA 程序
 
 | 场景 | 用什么 |
 |---|---|
@@ -132,9 +122,11 @@ NetworkDirect SDK，所以 CI 跑的正是这五套（外加 `hygiene.ps1` 这�
 
 **F6 的 target 是生命周期测试替身，不是互操作 target**：它的 host 是严格一问一答，
 所以它只挂一个 Receive，遇到会流水的真实 host 会丢 capsule（DESIGN §8.41）。
-F5 的 target 有 8 槽 receive ring 与延迟完成，能扛住队列深度 32 的 host。
+F5 的 target 有 32 槽 receive ring 与延迟完成，能扛住队列深度 32 的 host。
 
-## 当前状态
+## 用户态 RDMA 互操作结果
+
+下表记录 F 系列 NetworkDirect 测试与 iSCSI 桥测试。1 TB 磁盘和各项吞吐数字对应表中各自的访问路径。[设计与测量记录](DESIGN.md)
 
 | 验收项 | 状态 |
 |---|---|
@@ -143,11 +135,11 @@ F5 的 target 有 8 槽 receive ring 与延迟完成，能扛住队列深度 32 
 | 3 写后读逐字节一致 | ✅ F3 |
 | 4 错误路径有界（含对端消失，双向） | ✅ F3 / F6 / F7 |
 | 5 **我们的 host ↔ Linux `nvmet`** | ✅ **跑通了**：`initiator failures: 0`（36 项检查），含逐字节一致的 WRITE/READ、32 条在飞的流水线，以及 **4 条 I/O 队列各自同时跑一条命令**（DESIGN §8.46、§8.49） |
-| 6 吞吐 vs 裸 RDMA 基线 | ✅ 最好 **1.81 GB/s**（1722 MiB/s 写、8 条在途、256 KiB 命令）= 重新实测的裸链路天花板的 **61%**：官方 NetworkDirect 工具（同一 provider、同一张卡、单 QP、每档 10 s）跑 **2.97 GB/s = 40G 线速的 59%**，8 MiB 时掉到 2.42 GB/s（源缓冲不再驻留 cache）。数字必须带条件：同一配置 3 次平均是 1.45–1.60 GB/s，所以这层 NVMe-oF 大约吃掉一半链路，而不是旧记录里"2.53 GB/s 基线的 48%"（DESIGN §8.67，取代 §8.16）。在深度 1 的 48 MiB 串行读测试中，目标端逐命令同步写日志时为 **4.9 MiB/s**，同样条件下将目标端标准输出重定向到 `NUL` 时为 **255.3 MiB/s**（DESIGN §8.68(0)） |
+| 6 用户态 RDMA 写吞吐 | F4 使用同一台 Windows 主机上两个直连的 40 Gb/s 端口，单 I/O 队列、8 条命令在途。1 MiB 写入三次分别为 **1,722 / 1,552 / 1,531 MiB/s**。256 KiB 写入均值为 **1,508 MiB/s**。在相同端口上，NetworkDirect 工具的 256 KiB 裸写入为 2.97 GB/s（DESIGN §8.67）。 |
 | 7 **我们的 target ↔ Linux `nvme-cli`** | ✅ **跑通了**：`nvme connect` rc=0，`nvme list` 出现 `NDVMEOF0000000000001`，128 块写入→flush→读回 **`cmp` 逐字节相同**；主机建 **8 条 I/O 队列**、命令分散在 **6 条**上（DESIGN §8.46、§8.49） |
 | 8 **DH-HMAC-CHAP 在带内认证** | ✅ **两个方向都跑通了（Linux 对端实测）**：真 Linux 主机用 `nvme connect -S <key>` 认证到我们的 target（内核日志 `qid 0: authenticated with hash hmac(sha256) dhgroup ffdhe2048`，单向与**双向**都通过并搬运了数据，**错密钥被拒**，`authRefused=0`）；反向也一样——我们的 host 认证到**要求认证的 nvmet**，`Success2 sent (the controller's own response verified)`，即真 ffdhe2048 DH + 双向（DESIGN §8.51、§8.52） |
 | 9 **Linux 的 1 TB 真盘成为 Windows 的活动盘** | ✅ Linux `/dev/nvme1n1`（CT1000P3PSSD8，1953525168 × 512 B = 931.51 GiB）出现为 `Get-Disk` #3，**Online**、GPT、NTFS `E:` 可读；两次与 Linux 侧的字节级对照；**全程零写入**（DESIGN §8.55、§8.56，[EVIDENCE-1TB.md](EVIDENCE-1TB.md)） |
-| 10 **持续串流压测** | ⚠️ 读：整条 Windows 路径在**队列深度 1** 时 **79 MB/s**（64 KiB 块、单线程同步读；每条命令 0.755 ms，其中 Data-In socket 写 0.635 ms、NVMe 暂存 0.115 ms），**8 个并发读者时 230.6 MB/s**；1 MiB 读在深度 1 达 **119.7 MB/s**（Windows 会把 CDB 放大到 256 KiB，于是一条命令 = 一次 256 KiB 的 NVMe 读 + 4 个 Data-In PDU，见 DESIGN §8.59）。**报这个桥的吞吐必须带上队列深度**：早先的"73–102 MB/s"是单线程夹具的数字，不是天花板。单命令开销的大头在 **initiator 的 Data-In 路径**而不在本桥：发 64 KiB 给它要 669 µs，而从它那收同样的 64 KiB 只要 306 µs；两个 target 侧优化（BHS+数据合并为一次 `WSASend`、1 MiB socket 缓冲）实测都无效（§8.61）。全程零错误；数据路径 trace 默认关闭（打开慢约 20 倍），调试用 `-iscsitrace`，要每条命令的耗时分解用 `-iscsitime`。裸栈 **1230 / 1179 MiB/s**（写/读，20 轮）。**桥的写路径任意尺寸都可用，包括"新会话第一条就写 4 MiB"，** 三条独立证据（initiator 读回、显式 SYNCHRONIZE CACHE 之后的后端 namespace 文件、PDU 轨迹）逐字节一致。把突发尺寸按"调 Windows 侧"一节调好之后实测：**4 MiB 读 75-82 MB/s、4 MiB 写 69 ms、16 MiB 写 275 ms（61 MB/s）**，全部逐字节验证。调之前同一个桥的 4 MiB 读只有 11.9 MB/s——因为 Windows initiator 每条命令发 256 KiB，而且每条命令、每个 Data-Out PDU 收 ~16-20 ms 固定开销（DESIGN §8.68）。这就是当前的天花板：不是链路（2.97 GB/s 在那儿闲着）、不是 RDMA 栈（流水 1.5-1.8 GB/s），也不是这个桥（中位 207 µs 答完，8 个并发读者时仍有 94% 时间空闲）。桥默认只读（拒绝写入前会先把第一段数据排空，会话不会因此被撕开），故第 9 项不受影响 |
+| 10 iSCSI 桥持续读写 | 64 KiB 读取在单个同步读取线程下为 **79 MB/s**，8 个读取线程合计 **230.6 MB/s**。在 48 MiB 测试命名空间上调整 iSCSI 突发尺寸后，QD1 下 4 MiB 读取为 **75–82 MB/s**，写入 16 MiB 用时 **275 ms**，读回数据逐字节一致（DESIGN §8.59、§8.68）。 |
 
 第 5、7 项是唯一能发现"我们两端一起写错"的测试——第一次真跑，
 它们一共抓出 **11 个缺陷**，其中 7 个是我们两端对同一字段的理解与规范不一致，
@@ -218,12 +210,9 @@ Windows 缺失的那个角色（客户端 SKU 没有内置 NVMe-oF initiator）�
 写入要等 `-Unmount` 才回推。实测一整圈对得上 —— Linux 读回 64 MiB 的 sha256 与本机镜像
 逐字节相同，重新挂载后文件仍在、2 MiB 随机文件校验和不变。
 
-**那种"不是活动块设备"的遗憾，在 §8.55 被去掉了**：底下这一条路给出的是**真的活动磁盘**。
+**通过用户态 iSCSI 桥实时访问远端盘（§8.55）**
 
-**用户态 iSCSI 桥（§8.55）：让 Windows 自带的 initiator 把远端盘当自己的盘用**
-
-内核驱动那一层我们不做（客户端 SKU 没有 NVMe-oF initiator，用户态也没法把自己塞进卷栈），
-所以反过来做：我们自己实现 iSCSI 的**对端**，Windows 用它内核里现成的 initiator 连上来。
+Windows 自带的 iSCSI 发起端连接本机的用户态桥，后者通过 NetworkDirect 访问远端 RDMA 命名空间。
 `src/nvmeof_iscsi.h` 是那个 target，后端直接调同一进程、同一条队列对上的 NVMe-oF initiator
 ——没有第二个连接、没有 IPC。
 
@@ -231,7 +220,7 @@ Windows 缺失的那个角色（客户端 SKU 没有内置 NVMe-oF initiator）�
 # 我们的 NVMe-oF initiator 接到 Linux nvmet，同时把结果用 iSCSI 暴露给 Windows
 .\f5_interop.exe -initiator 192.168.100.5 4420 192.168.100.2 `
                  -subnqn nqn.2024-01.local.rdma:linux-nvmet -iscsi 3260
-# Windows 自带的 initiator 登录（不需要任何内核驱动）
+# Windows 自带的 iSCSI 发起端登录
 iscsicli AddTargetPortal 127.0.0.1 3260
 Connect-IscsiTarget -NodeAddress iqn.2024-01.com.nvmeof:bridge0 -IsPersistent $false
 Get-Disk | Where-Object BusType -eq 'iSCSI'      # -> NVMEOF iSCSI-NVMeoF, Online, GPT
@@ -260,8 +249,7 @@ Number FriendlyName        PartitionStyle OperationalStatus SizeGB IsReadOnly
 - **零写入，由盘自己证明**：SMART `Data Units Written` 挂载前后**都是 32884752**，
   而 `Data Units Read` 从 144240893 涨到 144241018。747 条 CDB 里只有**一次**写尝试
   （Windows 想写 NTFS 脏位，LBA 651264），被桥按只读拒成 CHECK CONDITION。
-- 只读是**栏杆**不是默认值：`-iscsirw` 不开、MODE SENSE 报 WP、WRITE 在 SCSI 层拒绝
-  —— nvmet 没有只读 namespace 属性，只能在这一侧保证。
+- 1 TB 实盘测试使用桥的默认只读模式。MODE SENSE 返回写保护位，桥在 SCSI 层拒绝 WRITE。
 - 最后一段路是链路：`src/interop_link.ps1 -Action Up` 把一个 CX3 口桥进 LAN 段，
   让对端的软件 RoCE 能 ARP 到；收工用 `-Action Down` + `-Action RestoreMtu` 把绑定还给系统。
 
@@ -334,52 +322,18 @@ Get-Disk | Where-Object BusType -eq 'iSCSI'
   （服务的端到端验证就是这么做的：安装 → 供一个已知图案 → `0 / 65536 字节不符` → `Stop-Service`
   → 干净地 `exiting (rc 0)`）。
 
-## 硬件前提
+## 测试硬件
 
-- 一台 Windows 机器 + 一块支持 RoCE 的网卡（本工程实测：ConnectX-3 Pro，
-  HP 544+FLR-QSFP，固件 2.40.5000，WinOF 的 ND 提供者）。
-- 自测只要一块双口卡把两口直连即可。
-- 互操作需要一个**本地** Linux 对端（普通机器 + 软件 RoCE `rxe` 就够；
-  云服务器不行——RoCE 不过路由，见 `INTEROP_F5.md`）。
+TCP 使用普通 IP 网络。F5 的 `-simconnect` 在进程内运行，StorPort 模拟驱动在开启测试签名的 x64 客机中运行，两项模拟测试都可以在没有 RDMA 网卡的机器上完成。Windows 端的硬件 RDMA 记录使用 ConnectX-3 Pro 和 WinOF NetworkDirect 提供程序。Linux 互操作环境使用本地对端和软件 RoCE（`rxe`）。[实验拓扑](INTEROP_F5.md)
 
-## Windows 内核驱动
+## Windows 内核驱动测试
 
-上面的用户态栈是这个项目成熟的一半。另一半是真正的 Windows 内核驱动 —— 用户态进程无法把卷
-注入 Windows 存储栈，**只有驱动可以**，而资源管理器里出现盘符最终靠的正是这个。
+TCP 复测手册涵盖 x64 微型端口的编译、测试签名、连接 Linux 测试命名空间以及数据校验。StorPort 模拟驱动有独立的构建选项（`--rdma-sim`）、INF 和设备 ID，每次加载驱动都会重新创建内存盘。[TCP 复测手册](evidence/nvmetcp-perf-2026-11-28.md) · [StorPort 模拟测试](evidence/rdma-storport-sim.md)
 
-| 阶段 | 做了什么 | 状态 |
-|---|---|---|
-| **D0** | 内核驱动打开 NDK 提供程序、注册内存区域，并在这块硬件上**完成一次 RDMA 读** | ✅ 4096 字节逐字节一致 |
-| **D1** | **StorPort 微型端口驱动**呈现虚拟 LUN，Windows 因此看到一块真盘 | ✅ `Disk 4 NVMeoFND RAM LUN 0001`、BusType Fibre Channel、GPT + NTFS、**盘符 `X:`**，文件写入读出都经过卷栈 |
-| **D2** | **内核态的 NVMe-oF 发起端**：adapter → PD → CQ → QP → connector → MR → 注册内存（rkey/lkey）全部 `STATUS_SUCCESS` | ✅ bring-up 全绿可复现；fabrics 交换卡在缺少一个在线的 RDMA 目标 |
-
-即使你从不加载这个驱动，这三点也值得知道：
-
-- **hypervisor 会挡住 Mellanox 的 NDK 提供程序。** Hyper-V 开着时 `NdkOpenAdapter` 返回
-  `0xC0010011`，任何走到连接路径的代码都会以 `0x139`（`P1 = 0xa`，incorrect stack）崩溃。
-  `bcdedit /set hypervisorlaunchtype off` 之后适配器打开、整条路径行为正常：hypervisor 接管了
-  DMA 重映射，2020 年的 WinOF 驱动在这块卡上无法在其下立足。**用户态的 NetworkDirect 同样被挡**。
-- **失败的 RDMA 连接必须关闭，而关闭回调只收一个参数。** `NDK_FN_CLOSE_COMPLETION` 是
-  `VOID (PVOID Context)`（没有 status），而 `NdkDeregisterMr` 收 `(Context, Status)`；共用
-  一个两参数回调是类型不匹配。失败的连接会在 `mlx4eth63` 里留下状态，约**九十秒后**触发
-  `KERNEL_SECURITY_CHECK_FAILURE`。那个延迟加上无法展开的栈，正是这些崩溃长期躲过转储分析的原因。
-  见 [TEARDOWN-FIX-PROVEN.md](TEARDOWN-FIX-PROVEN.md)。
-- **单块 HCA 不能连自己。** 从 `192.168.100.2` 连到 `192.168.100.2`（用户态发起端同样）被立刻
-  拒绝：`0xC0000236 ND_CONNECTION_REFUSED`，目标端什么也没收到。要演示必须第二台机器，或者
-  第二个有独立地址的 RDMA 端口。
-
-完整记录与仍未解决的问题见 [KERNEL-NVMEOF-STATUS.md](KERNEL-NVMEOF-STATUS.md)。
+早期内核探针在 ConnectX-3 Pro 上验证过单项操作。D0 完成一次 4 KiB NDK 读取，数据逐字节一致。另一次双口测试完成了连接握手，首个 `NdkSend` 在提供程序内挂起。D1 验证了 Windows 枚举内存 LUN 并挂载 NTFS。[D0 硬件读取](DRIVER-D0.md) · [NDK 回环记录](evidence/NDK-LOOPBACK-2026-10-18.md) · [D1 内存盘](DRIVER-D1.md)
 
 ## 许可
 
-**Apache License 2.0**（`LICENSE`）—— 逐字官方原文，版权声明见 [NOTICE](NOTICE)。
+项目代码采用 Apache License 2.0，条款和版权声明见仓库正文。[LICENSE](LICENSE) · [NOTICE](NOTICE)
 
-选 Apache 而非 copyleft 是有意的。这是一个 Windows 驱动与协议栈：它依赖 WDK/NDIS 的示例
-材料、NVMe 与 RDMA 规范的参考代码，以及周边生态的惯例，而这些都在 Apache 2.0 或兼容的
-宽松协议之下。**显式的专利授权**条款，对"实现别人的协议"这件事才是真正重要的那一条；
-同时它允许商业使用与闭源使用，无需另行签署协议。
-
-仅作对照阅读、**不参与编译或链接**的第三方材料列在 [THIRD-PARTY.md](THIRD-PARTY.md) 中，
-并附各自的协议。其中 `GPL-2.0-only` 的材料与本仓库所发布的许可**不兼容**，只能作参考。
-
-
+第三方材料保留各自的许可。`ref/` 中的 Linux 头文件用于校对协议常量，不参与驱动编译。[第三方材料说明](THIRD-PARTY.md)
