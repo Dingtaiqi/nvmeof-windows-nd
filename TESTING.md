@@ -57,15 +57,32 @@ The Windows-only Rust fixture uses one admin queue and one I/O queue over an IPv
 Run from the repository root on x64 Windows with Rust MSVC and the F5 build prerequisites. The two Python tests use temporary images. 以下命令在 x64 Windows 仓库根目录运行，两个 Python 测试只使用临时镜像。[F5 build prerequisites](README.md#build-the-windows-drivers)
 
 ```powershell
-cargo build --release --locked --manifest-path rust/f5-target/Cargo.toml
-python tests/ndk/test_windows_peer.py rust/f5-target/target/release/f5-target.exe
+cargo rustc --manifest-path rust/f5-target/Cargo.toml --locked --release --target x86_64-pc-windows-msvc --bin f5-target -- -C target-feature=+crt-static
+$rustPeer = 'rust/f5-target/target/x86_64-pc-windows-msvc/release/f5-target.exe'
+python tests/ndk/test_windows_peer.py $rustPeer
 .\src\run_f5.ps1 -BuildOnly -NetworkDirectSdk 'C:\sdk\NetworkDirect'
-python tests/ndk/test_rust_peer.py rust/f5-target/target/release/f5-target.exe --compare src/f5_interop.exe
+python tests/ndk/test_rust_peer.py $rustPeer --compare src/f5_interop.exe
 .\src\run_f5.ps1 -BuildOnly -RustFileBackend -NetworkDirectSdk 'C:\sdk\NetworkDirect'
 python tests/ndk/test_windows_peer.py src/f5_interop_rust_file.exe
 ```
 
 The 2 MiB and 64 MiB software regressions passed against both Rust-backed targets. Additional testing verified read/write above 2 TiB, FUA readback from the backing file, adjacent sectors, disk identity across restart and rejection of stale queue connections in the standalone Rust target. The optional F5 build linked NetworkDirect 2.0.1. The available Windows host reached the adapter-open call with no usable adapter at its loopback address. Physical RDMA data transfer with the Rust backend is pending. 两种 Rust 后端都通过了软件回环和大容量测试。真实网卡上的传输和性能仍待实测。
+
+### Windows StorPort guest verification / Windows 内核测试
+
+On 2026-11-29 a Windows Server 2025 guest on PVE used the test-signed StorPort driver with the software NDK provider fixture. It connected to the standalone Rust peer through the guest's IPv4 loopback. The ordinary dynamic Rust build failed to start on the clean guest without the Visual C++ runtime, so the tested executable used a static MSVC runtime.
+
+The kernel enumerated one new 80 MiB Windows disk and read the marker seeded in the scratch image. A 32 KiB SCSI FUA write matched an independent read of the backing image before SCSI Flush. The guest initialized GPT and NTFS on the scratch disk, flushed a file, and verified its SHA-256. After the disk was taken offline and the Rust process restarted, the driver reopened the controller with status 0. The same disk UniqueId and NTFS file checksum were observed after bringing the disk online.
+
+PVE 上的 Windows Server 2025 通过测试签名的 StorPort 驱动和软件 NDK 提供程序，实际挂载了 Rust 导出的 80 MiB 磁盘。测试覆盖了 GPT/NTFS、32 KiB FUA 在显式 Flush 前的独立读回，以及重启 Rust 进程后的自动重连。重连前后的磁盘 UniqueId 和文件校验值一致。上面的命令使用静态 CRT，供缺少 Visual C++ 运行库的测试机使用。
+
+| Guest test artifact | SHA-256 |
+| --- | --- |
+| Statically linked Rust peer | `E49D07713067A95CF57DF8A240F5CFE4002EA1C2B2FEA97A2A00AE1A6E9D62F8` |
+| Windows software NDK fixture driver | `48BFF7E57B1419DA75ED7E9A1467BF6445A72C6619B236B8F60C7B3D32959855` |
+| Flushed file and readback after reopening | `5AEFBA1D7CF327A632662A05ECE2DF98102597982CCF730567C2EF81C4062C4A` |
+
+### Physical RDMA acceptance / 物理 RDMA 验收
 
 Hardware acceptance for the Rust backend starts with a disposable namespace on the ConnectX-3 Pro cable loop. Verify NTFS read/write, FUA/Flush, unchanged disk identity after a target restart, and compare throughput and p99 latency with the C++ backend on the same topology. After that, the next C++ components to port are the NetworkDirect target queue adapter, the user-mode initiator and the iSCSI bridge. Use the current C++ executables and regression suites as references for each port.
 
