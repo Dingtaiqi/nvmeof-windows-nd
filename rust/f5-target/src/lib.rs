@@ -12,5 +12,6 @@ compile_error!("f5-target is Windows-only: namespace identity uses Windows file 
 
 pub mod file_backend;
 pub mod namespace;
+mod namespace_io;
 pub mod protocol;
 pub mod transport;

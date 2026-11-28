@@ -24,6 +24,8 @@ use std::ptr;
 use std::slice;
 
 use crate::namespace::Namespace;
+use crate::namespace_io;
+use crate::protocol::{SC_DATA_XFER_ERROR, SC_SGL_INVALID_DATA};
 
 /// Opaque to C++; the only thing the caller may do with it is pass it back.
 pub struct F5File {
@@ -211,4 +213,115 @@ pub unsafe extern "C" fn f5file_close(file: *mut F5File) {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         drop(Box::from_raw(file));
     }));
+}
+
+/// Validate a Read or Write capsule without touching the namespace.
+///
+/// Only scalar capsule fields cross this ABI.  On success `*out_offset` and
+/// `*out_bytes` describe the transfer the caller should move; on failure they
+/// are left unchanged.  The return value is an NVMe status code (0 success).
+///
+/// # Safety
+/// `out_offset` and `out_bytes` must be non-null, aligned and writable.
+#[no_mangle]
+pub unsafe extern "C" fn f5cmd_read_write(
+    nsid: u32,
+    slba: u64,
+    nlb_minus_one: u32,
+    sgl_present: u32,
+    sgl_len: u64,
+    ns_blocks: u64,
+    max_bytes: u64,
+    out_offset: *mut u64,
+    out_bytes: *mut u32,
+) -> i32 {
+    guarded(|| {
+        if out_offset.is_null()
+            || !aligned(out_offset)
+            || out_bytes.is_null()
+            || !aligned(out_bytes)
+        {
+            return ERR_ARGUMENT;
+        }
+        let Ok(sgl_len) = usize::try_from(sgl_len) else {
+            return i32::from(SC_DATA_XFER_ERROR);
+        };
+        match namespace_io::validate_read_write(
+            nsid,
+            slba,
+            nlb_minus_one,
+            (sgl_present != 0).then_some(sgl_len),
+            ns_blocks,
+            false,
+            max_bytes,
+        ) {
+            Ok(range) => {
+                unsafe {
+                    *out_offset = range.offset;
+                    *out_bytes = range.bytes;
+                }
+                OK
+            }
+            Err(sc) => i32::from(sc),
+        }
+    })
+}
+
+/// Return the NVMe status for a Write Zeroes capsule.
+#[no_mangle]
+pub extern "C" fn f5cmd_write_zeroes(
+    nsid: u32,
+    slba: u64,
+    nlb_minus_one: u32,
+    sgl_len: u64,
+    ns_blocks: u64,
+) -> i32 {
+    guarded(|| {
+        let Ok(sgl_len) = usize::try_from(sgl_len) else {
+            return i32::from(SC_SGL_INVALID_DATA);
+        };
+        namespace_io::validate_write_zeroes(nsid, slba, nlb_minus_one, sgl_len, ns_blocks)
+            .map_or_else(i32::from, |_| OK)
+    })
+}
+
+/// Validate a streamed DSM range list and, when CDW11's AD bit is set, zero
+/// every non-empty range.  `data` is the caller's landing buffer: it is
+/// borrowed, never copied.  Returns the NVMe status and the number of bytes
+/// zeroed (also on a late I/O failure), so C++ keeps its accounting.
+///
+/// # Safety
+/// `file` must be a handle from `f5file_open`.  `data` must point at `data_len`
+/// readable bytes.  `out_bytes` must be non-null, aligned and writable.
+#[no_mangle]
+pub unsafe extern "C" fn f5cmd_dsm(
+    file: *mut F5File,
+    nlb_minus_one: u32,
+    attr: u32,
+    data: *const u8,
+    data_len: usize,
+    out_bytes: *mut u64,
+) -> i32 {
+    guarded(|| {
+        if file.is_null() || !aligned(file) || out_bytes.is_null() || !aligned(out_bytes) {
+            return ERR_ARGUMENT;
+        }
+        unsafe { *out_bytes = 0 };
+        if data_len > namespace_io::DSM_MAX_BYTES {
+            return i32::from(SC_SGL_INVALID_DATA);
+        }
+        if data_len != 0 && data.is_null() {
+            return ERR_ARGUMENT;
+        }
+        let list: &[u8] = if data_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(data, data_len) }
+        };
+        let namespace = unsafe { &(*file).namespace };
+        let (status, zeroed) =
+            namespace_io::dsm(namespace, 1, nlb_minus_one, attr, true, data_len, list);
+        unsafe { *out_bytes = zeroed };
+        i32::from(status)
+    })
 }

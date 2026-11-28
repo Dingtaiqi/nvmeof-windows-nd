@@ -82,6 +82,14 @@ PVE 上的 Windows Server 2025 通过测试签名的 StorPort 驱动和软件 ND
 | Windows software NDK fixture driver | `48BFF7E57B1419DA75ED7E9A1467BF6445A72C6619B236B8F60C7B3D32959855` |
 | Flushed file and readback after reopening | `5AEFBA1D7CF327A632662A05ECE2DF98102597982CCF730567C2EF81C4062C4A` |
 
+### Shared namespace commands / 共用的命名空间命令
+
+The Rust peer and the optional F5 build share LBA and transfer-length validation for Read, Write and Write Zeroes. F5 fetches a correctly sized DSM range list through its existing NetworkDirect queue. For a streamed file, the Rust backend checks every descriptor before applying deallocation. The F5 transport, async completion handling and small-image cache use the existing C++ path.
+
+The original C++ F5, the Rust-backed F5 and the standalone Rust peer passed the Windows software tests. These include an out-of-range second DSM descriptor that must leave the first range intact, a range-level AD bit without a command-level deallocation request, and a 256-descriptor list. With the software NDK fixture in the Windows guest, the rebuilt F5 also passed NTFS, FUA readback, disk identity and automatic reconnection after a target restart. The executable tested in the guest had SHA-256 `AD0FEA134503E85690C457867F40A355F994ED2B4F4D79B722D5DE8B5C5640DA`.
+
+独立 Rust 目标端与可选 F5 构建共用读写和 Write Zeroes 的 LBA、长度验证。对于流式镜像，F5 的 NetworkDirect 队列接收 DSM 描述符后，由 Rust 逐项验证并执行清零。三种构建均通过 DSM 和高地址回归测试，接入 Rust 的 F5 也再次通过了 Windows 内核模拟通道的挂盘和重连测试。
+
 ### Physical RDMA acceptance / 物理 RDMA 验收
 
 Hardware acceptance for the Rust backend starts with a disposable namespace on the ConnectX-3 Pro cable loop. Verify NTFS read/write, FUA/Flush, unchanged disk identity after a target restart, and compare throughput and p99 latency with the C++ backend on the same topology. After that, the next C++ components to port are the NetworkDirect target queue adapter, the user-mode initiator and the iSCSI bridge. Use the current C++ executables and regression suites as references for each port.

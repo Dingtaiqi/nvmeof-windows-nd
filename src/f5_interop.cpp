@@ -335,6 +335,16 @@ int  f5file_write(F5File* file, uint64_t offset, const uint8_t* data, size_t len
 int  f5file_zero(F5File* file, uint64_t offset, uint64_t len);
 int  f5file_flush(F5File* file);
 void f5file_close(F5File* file);
+// The same command validation and streamed DSM the Rust fixture runs; see
+// rust/f5-target/src/namespace_io.rs.
+int  f5cmd_read_write(uint32_t nsid, uint64_t slba, uint32_t nlb_minus_one,
+                      uint32_t sgl_present, uint64_t sgl_len, uint64_t ns_blocks,
+                      uint64_t max_bytes,
+                      uint64_t* out_offset, uint32_t* out_bytes);
+int  f5cmd_write_zeroes(uint32_t nsid, uint64_t slba, uint32_t nlb_minus_one,
+                        uint64_t sgl_len, uint64_t ns_blocks);
+int  f5cmd_dsm(F5File* file, uint32_t nlb_minus_one, uint32_t attr,
+               const uint8_t* data, size_t data_len, uint64_t* out_bytes);
 }
 static F5File* g_rustFile = nullptr;
 #else
@@ -3666,6 +3676,50 @@ static bool targetAdmin(Queue& q, Device& d, F5State& st, int slot) {
     return q.send(d.region(respOff), 16, CTX_RESP);
 }
 
+#ifdef F5_RUST_FILE_BACKEND
+// A C ABI return is an NVMe status code on success/failure, or a negative
+// argument/panic code from file_backend.rs's guarded wrappers.
+static uint8_t rustStatus(int rc) {
+    if (rc == 0) return NVMEOF_SC_SUCCESS;
+    return (rc > 0 && rc <= 0xFF) ? (uint8_t)rc : (uint8_t)NVMEOF_SC_INTERNAL;
+}
+#endif
+
+// File-backed commands in the opt-in build take their validation from the same
+// Rust module the fixture uses.  The memory-only path (and every build without
+// the Rust backend) keeps the C++ checks that have always run here.
+static uint8_t validateReadWrite(uint32_t nsid, uint64_t slba, uint32_t blocks,
+                                 const Sgl& sgl, uint64_t* offset, uint32_t* bytes) {
+#ifdef F5_RUST_FILE_BACKEND
+    if (nsFileActive()) {
+        return rustStatus(f5cmd_read_write(nsid, slba, blocks - 1, sgl.present ? 1u : 0u,
+                                          sgl.len, g_nsBlocks, g_streamFile ? kFileSlotBytes : kNsBytes,
+                                          offset, bytes));
+    }
+#endif
+    if (nsid != 1) return NVMEOF_SC_INVALID_NS;
+    if (slba >= g_nsBlocks || blocks > g_nsBlocks - slba) return NVMEOF_SC_LBA_RANGE;
+    if (!sgl.present) return NVMEOF_SC_SGL_INVALID_TYPE;
+    uint32_t len = blocks * kBlockSize;
+    if (sgl.len < len || (g_streamFile && len > kFileSlotBytes)) return NVMEOF_SC_DATA_XFER_ERROR;
+    *offset = slba * kBlockSize;
+    *bytes = len;
+    return NVMEOF_SC_SUCCESS;
+}
+
+static uint8_t validateWriteZeroes(uint32_t nsid, uint64_t slba, uint32_t blocks,
+                                   const Sgl& sgl) {
+#ifdef F5_RUST_FILE_BACKEND
+    if (nsFileActive()) {
+        return rustStatus(f5cmd_write_zeroes(nsid, slba, blocks - 1, sgl.len, g_nsBlocks));
+    }
+#endif
+    if (nsid != 1) return NVMEOF_SC_INVALID_NS;
+    if (sgl.len != 0) return NVMEOF_SC_SGL_INVALID_DATA;
+    if (slba >= g_nsBlocks || blocks > g_nsBlocks - slba) return NVMEOF_SC_LBA_RANGE;
+    return NVMEOF_SC_SUCCESS;
+}
+
 // Answer one I/O capsule.  Same shape as the admin path, with the NVM command
 // set: Read, Write, Flush - and the SGL subtypes a real host marks.
 //
@@ -3723,7 +3777,6 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
         uint32_t nsid = nvmeof_rd32(cap + 4);
         uint64_t slba = nvmeof_rd64(cap + 40);
         uint32_t blocks = (uint32_t)(nvmeof_rd32(cap + 48) & 0xFFFF) + 1;
-        uint32_t bytes = blocks * kBlockSize;
         Sgl sgl = parseSgl(cap);
         st.ioCommands++;
         st.ioPerQueue[qi]++;
@@ -3746,11 +3799,10 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
                    (unsigned long long)slba, blocks, (unsigned long long)sgl.addr, sgl.key,
                    sgl.len, sgl.invalidate ? " INVALIDATE" : "");
         }
-        if (nsid != 1) { sc = NVMEOF_SC_INVALID_NS; }
-        else if (slba >= g_nsBlocks || blocks > g_nsBlocks - slba) { sc = NVMEOF_SC_LBA_RANGE; }
-        else if (!sgl.present) { sc = NVMEOF_SC_SGL_INVALID_TYPE; }
-        else if (sgl.len < bytes || (g_streamFile && bytes > kFileSlotBytes)) { sc = NVMEOF_SC_DATA_XFER_ERROR; }
-        else {
+        uint64_t offset = 0;
+        uint32_t bytes = 0;
+        sc = validateReadWrite(nsid, slba, blocks, sgl, &offset, &bytes);
+        if (sc == NVMEOF_SC_SUCCESS) {
             // The Invalidate subtype is SERVED, not refused: a default Linux host
             // marks 0x4f on every read and write, and its completion path
             // invalidates its own key when the response carries no invalidation.
@@ -3760,7 +3812,7 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
             // what stops it from taking the next capsule - and a host with eight
             // commands in flight sends the next capsule immediately.
             uint8_t* ns = nsIoBuffer(d, slba, qi, slot);
-            bool ready = op != NVMEOF_OPC_READ || !g_streamFile || nsFileIo(slba * kBlockSize, ns, bytes, false);
+            bool ready = op != NVMEOF_OPC_READ || !g_streamFile || nsFileIo(offset, ns, bytes, false);
             bool ok = ready && ((op == NVMEOF_OPC_WRITE)
                           ? q.read(ns, bytes, sgl.addr, sgl.key, CTX_IO_DATA(qi, slot))
                           : q.write(ns, bytes, sgl.addr, sgl.key, CTX_IO_DATA(qi, slot)));
@@ -3802,14 +3854,8 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
         // No data phase at all: whatever the host put in the dptr, it is not used -
         // and a length is not allowed there (nvmet checks the transfer length against
         // 0 for every no-data opcode).
-        if (nsid != 1) { sc = NVMEOF_SC_INVALID_NS; }
-        else if (sgl.len != 0) {
-            printf("        a no-data command carries a %u-byte dptr -> SGL_INVALID_DATA\n",
-                   sgl.len);
-            sc = NVMEOF_SC_SGL_INVALID_DATA;
-        }
-        else if (slba >= g_nsBlocks || blocks > g_nsBlocks - slba) { sc = NVMEOF_SC_LBA_RANGE; }
-        else {
+        sc = validateWriteZeroes(nsid, slba, blocks, sgl);
+        if (sc == NVMEOF_SC_SUCCESS) {
             uint32_t bytes = blocks * kBlockSize;
             if (!nsZero(d, slba, blocks, (cdw12 & (1u << 30)) != 0)) sc = NVMEOF_SC_INTERNAL;
             else st.bytesZeroed += bytes;
@@ -3852,6 +3898,21 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
                            sgl.addr, sgl.key, CTX_DATA)) {
                 sc = NVMEOF_SC_DATA_XFER_ERROR;
             } else {
+#ifdef F5_RUST_FILE_BACKEND
+                if (g_streamFile) {
+                    // The queue has fetched the list; Rust validates every
+                    // descriptor before zeroing anything and reports how much
+                    // it zeroed.  Small cached images keep the C++ path below.
+                    uint64_t zeroed = 0;
+                    sc = rustStatus(f5cmd_dsm(g_rustFile, nr - 1, attr, list, sgl.len, &zeroed));
+                    st.bytesZeroed += zeroed;
+                    if (sc == NVMEOF_SC_SUCCESS) {
+                        st.dsmCommands++;
+                        printf("        %u range(s) via the Rust backend, %llu bytes zeroed\n",
+                               nr, (unsigned long long)zeroed);
+                    }
+                } else {
+#endif
                 // WHICH BIT MEANS "deallocate" was measured, because the two obvious
                 // answers differ and only one of them matches the reference:
                 //
@@ -3907,6 +3968,9 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
                     printf("        no AD bit in CDW11: the ranges are attributes only, "
                            "nothing is changed (as the reference)\n");
                 }
+#ifdef F5_RUST_FILE_BACKEND
+                }
+#endif
             }
         }
     } else if (op == NVMEOF_OPC_FABRICS) {

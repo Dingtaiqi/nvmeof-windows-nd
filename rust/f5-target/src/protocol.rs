@@ -7,6 +7,7 @@
 //! logic can be driven by the loopback fixture, RDMA, or a unit test.
 
 use crate::namespace::Namespace;
+use crate::namespace_io;
 
 pub const CAP_VALUE: u64 = 31u64 | (1u64 << 16) | (30u64 << 24) | (1u64 << 37);
 pub const VS_VALUE: u32 = 0x0001_0400;
@@ -521,43 +522,34 @@ impl Controller {
     }
 
     fn read_write(&mut self, writing: bool, cap: &[u8; 64], sgl_len: usize, data: &[u8]) -> Reply {
-        if rd32(cap, 4) != 1 {
-            return Reply::err(Status::generic(SC_INVALID_NS));
-        }
-        let slba = rd64(cap, 40);
-        let blocks = u64::from(rd32(cap, 48) & 0xffff) + 1;
-        let Some(end) = slba.checked_add(blocks) else {
-            return Reply::err(Status::generic(SC_LBA_RANGE));
+        let cdw12 = rd32(cap, 48);
+        let range = match namespace_io::validate_read_write(
+            rd32(cap, 4),
+            rd64(cap, 40),
+            cdw12 & 0xffff,
+            Some(sgl_len), // the transport already required a keyed SGL
+            self.ns.blocks,
+            true,
+            MAX_XFER as u64,
+        ) {
+            Ok(range) => range,
+            Err(sc) => return Reply::err(Status::generic(sc)),
         };
-        if end > self.ns.blocks {
-            return Reply::err(Status::generic(SC_LBA_RANGE));
-        }
-        let Some(bytes64) = blocks.checked_mul(512) else {
-            return Reply::err(Status::generic(SC_LBA_RANGE));
-        };
-        let Ok(bytes) = usize::try_from(bytes64) else {
-            return Reply::err(Status::generic(SC_DATA_XFER_ERROR));
-        };
-        if bytes > MAX_XFER || sgl_len != bytes {
-            return Reply::err(Status::generic(SC_DATA_XFER_ERROR));
-        }
-        let Some(offset) = slba.checked_mul(512) else {
-            return Reply::err(Status::generic(SC_LBA_RANGE));
-        };
+        let bytes = range.bytes as usize;
         if writing && data.len() != bytes {
             return Reply::err(Status::generic(SC_DATA_XFER_ERROR));
         }
         if writing {
-            if self.ns.write(offset, data).is_err() {
+            if self.ns.write(range.offset, data).is_err() {
                 return Reply::err(Status::generic(SC_INTERNAL));
             }
             // FUA makes this write durable before its completion, just like FLUSH.
-            if (rd32(cap, 48) & (1 << 30)) != 0 && self.ns.sync().is_err() {
+            if (cdw12 & (1 << 30)) != 0 && self.ns.sync().is_err() {
                 return Reply::err(Status::generic(SC_INTERNAL));
             }
             Reply::ok()
         } else {
-            match self.ns.read(offset, bytes) {
+            match self.ns.read(range.offset, bytes) {
                 Ok(payload) => Reply::data(0, payload),
                 Err(_) => Reply::err(Status::generic(SC_INTERNAL)),
             }
@@ -565,30 +557,19 @@ impl Controller {
     }
 
     fn write_zeroes(&mut self, cap: &[u8; 64], sgl_len: usize) -> Reply {
-        if rd32(cap, 4) != 1 {
-            return Reply::err(Status::generic(SC_INVALID_NS));
-        }
-        // A no-data command must not carry a dptr length.
-        if sgl_len != 0 {
-            return Reply::err(Status::generic(SC_SGL_INVALID_DATA));
-        }
-        let slba = rd64(cap, 40);
         let cdw12 = rd32(cap, 48);
-        let blocks = u64::from(cdw12 & 0xffff) + 1;
-        let Some(end) = slba.checked_add(blocks) else {
-            return Reply::err(Status::generic(SC_LBA_RANGE));
-        };
-        if end > self.ns.blocks {
-            return Reply::err(Status::generic(SC_LBA_RANGE));
-        }
-        let Some(bytes) = blocks.checked_mul(512) else {
-            return Reply::err(Status::generic(SC_LBA_RANGE));
-        };
-        let Some(offset) = slba.checked_mul(512) else {
-            return Reply::err(Status::generic(SC_LBA_RANGE));
+        let range = match namespace_io::validate_write_zeroes(
+            rd32(cap, 4),
+            rd64(cap, 40),
+            cdw12 & 0xffff,
+            sgl_len,
+            self.ns.blocks,
+        ) {
+            Ok(range) => range,
+            Err(sc) => return Reply::err(Status::generic(sc)),
         };
         // With or without DEAC (bit 25), the range must read back as zeros.
-        if self.ns.zero(offset, bytes).is_err() {
+        if self.ns.zero(range.offset, u64::from(range.bytes)).is_err() {
             return Reply::err(Status::generic(SC_INTERNAL));
         }
         if (cdw12 & (1 << 30)) != 0 && self.ns.sync().is_err() {
@@ -598,58 +579,23 @@ impl Controller {
     }
 
     fn dsm(&mut self, cap: &[u8; 64], sgl_len: usize, data: &[u8]) -> Reply {
-        if rd32(cap, 4) != 1 {
-            return Reply::err(Status::generic(SC_INVALID_NS));
+        let (status, _bytes_zeroed) = namespace_io::dsm(
+            &self.ns,
+            rd32(cap, 4),
+            rd32(cap, 40) & 0xff,
+            rd32(cap, 44),
+            // The transport rejects a non-keyed descriptor before dispatch; a
+            // zero-length keyed descriptor is the only absent-SGL shape it can
+            // express, and this keeps the fixture's SGL_INVALID_TYPE answer.
+            sgl_len != 0,
+            sgl_len,
+            data,
+        );
+        if status == SC_SUCCESS {
+            Reply::ok()
+        } else {
+            Reply::err(Status::generic(status))
         }
-        if sgl_len == 0 {
-            return Reply::err(Status::generic(SC_SGL_INVALID_TYPE));
-        }
-        let ranges = usize::from(rd32(cap, 40) as u8) + 1;
-        if sgl_len != ranges * 16 {
-            return Reply::err(Status::generic(SC_SGL_INVALID_DATA));
-        }
-        if ranges > 256 || sgl_len > 4096 {
-            return Reply::err(Status::generic(SC_INVALID_FIELD));
-        }
-        if data.len() != sgl_len {
-            return Reply::err(Status::generic(SC_SGL_INVALID_DATA));
-        }
-        // Validate every range before changing anything: a command that names an
-        // LBA outside the namespace must change nothing, not half.
-        for index in 0..ranges {
-            let blocks = u64::from(rd32(data, index * 16 + 4));
-            let slba = rd64(data, index * 16 + 8);
-            if blocks == 0 {
-                continue;
-            }
-            let Some(end) = slba.checked_add(blocks) else {
-                return Reply::err(Status::generic(SC_LBA_RANGE));
-            };
-            if end > self.ns.blocks {
-                return Reply::err(Status::generic(SC_LBA_RANGE));
-            }
-        }
-        // nvmet acts on the command-level AD bit (CDW11 bit 2) and ignores the
-        // per-range attributes; so does this target.
-        if (rd32(cap, 44) & 0x4) != 0 {
-            for index in 0..ranges {
-                let blocks = u64::from(rd32(data, index * 16 + 4));
-                let slba = rd64(data, index * 16 + 8);
-                if blocks == 0 {
-                    continue;
-                }
-                let Some(offset) = slba.checked_mul(512) else {
-                    return Reply::err(Status::generic(SC_LBA_RANGE));
-                };
-                let Some(bytes) = blocks.checked_mul(512) else {
-                    return Reply::err(Status::generic(SC_LBA_RANGE));
-                };
-                if self.ns.zero(offset, bytes).is_err() {
-                    return Reply::err(Status::generic(SC_INTERNAL));
-                }
-            }
-        }
-        Reply::ok()
     }
 
     fn flush(&mut self) -> Reply {
@@ -682,7 +628,7 @@ fn rd16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
-fn rd32(bytes: &[u8], offset: usize) -> u32 {
+pub(crate) fn rd32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
         bytes[offset],
         bytes[offset + 1],
@@ -691,7 +637,7 @@ fn rd32(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
-fn rd64(bytes: &[u8], offset: usize) -> u64 {
+pub(crate) fn rd64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes([
         bytes[offset],
         bytes[offset + 1],

@@ -91,6 +91,13 @@ def exercise(exe, image, size):
                     with image.open("rb") as f:
                         f.seek(lba * 512)
                         assert f.read(len(blocks)) == blocks
+                    # Reject the entire DSM command if any range is outside the image.
+                    spans = struct.pack("<IIQIIQ", 0, 1, lba, 0, 1, size // 512)
+                    io.command(9, 1, 1 | (4 << 32), data=spans, expected=0x80)
+                    assert io.command(2, 1, lba, 3, read=2048)[1] == blocks
+                    # An AD bit in a range alone does not request deallocation.
+                    io.command(9, 1, data=struct.pack("<IIQ", 4, 1, lba))
+                    assert io.command(2, 1, lba, 3, read=2048)[1] == blocks
                     # One DSM block, followed by one Write Zeroes FUA block.
                     io.command(9, 1, 4 << 32, data=struct.pack("<IIQ", 0, 1, lba+1))
                     io.command(8, 1, lba+2, 1 << 30)
