@@ -190,9 +190,11 @@ struct Link final : IND2Connector {
         return ND_SUCCESS;
     }
 
-    bool connect(uint16_t controller) {
+    bool connect(uint16_t controller, const nvmeof_rdma_request_pd* remote = nullptr) {
         nvmeof_rdma_request_pd pd{};
-        nvmeof_rdma_fill_req(&pd, qid, kSqDepth, controller);
+        if (remote) pd = *remote;
+        else nvmeof_rdma_fill_req(&pd, qid, kSqDepth, controller);
+        if (pd.qid != qid || pd.cntlid != controller) return false;
         if (qid && (qid > state.ioQueuesGranted || controller != state.cntlid)) return false;
         const size_t off = qid ? kIoCapOff : kAdminCapOff;
         void* ctx = qid ? CTX_IO_CAP(0, 0) : reinterpret_cast<void*>(CTX_ADMIN_CAP_BASE);

@@ -10,6 +10,7 @@ This project implements a Windows StorPort initiator for NVMe/TCP and a user-mod
 |---|---|
 | NVMe/TCP · native StorPort miniport (`nvmeofnd2.sys`) | Windows Server 2025 mapped a 2 TiB + 32 MiB Linux namespace and restored its NTFS drive letter after reboot. Windows and Linux verified the same file on a partition above 2 TiB. Tests also covered delayed target startup and six adapter disable/enable cycles. [Kernel validation](evidence/windows-kernel-parity-2026-11-29.md) |
 | NVMe/RDMA · native StorPort miniport (`nvmeofrdma.sys`) | The Windows kernel path mounted a 48 MiB disk with a test NDK provider and recovered from a mismatched completion. The shared host protocol exchanged data with stock Linux nvmet-rdma over Soft-RoCE. A physical Windows RNIC-to-Linux mount remains outstanding. [Build, evidence and hardware procedure](evidence/native-rdma-storport-2026-11-29.md) |
+| Windows → Windows · NVMe/RDMA StorPort to F5 | Windows Server 2025 mounted an NTFS volume above 2 TiB on a file exported by a second Windows host. FUA, independent target readback and reconnect identity checks passed using the software NDK provider. Physical RNIC-to-RNIC validation is pending. [Two-host results and setup](evidence/windows-to-windows-rdma-2026-11-29.md) |
 | NVMe/RDMA · user-mode NetworkDirect (F5) | Hardware interop was recorded in both directions with a Linux peer. Through the iSCSI bridge, the Windows built-in iSCSI initiator mounted a 1 TB Linux SSD read-only. [Interop runbook](INTEROP_F5.md) · [Disk evidence](EVIDENCE-1TB.md) |
 | NVMe/RDMA · StorPort simulator (`nvmeofrdsim.sys`) | A Windows Server 2025 guest mounted a 48 MiB RAM namespace. Tests verified NTFS I/O, Flush, FUA, partial completions and recovery after simulated faults. The endpoint runs in guest kernel memory. Native StorPort I/O through an RDMA NIC to a remote Linux namespace remains unverified. [Test procedure and results](evidence/rdma-storport-sim.md) |
 
@@ -364,8 +365,8 @@ keys; `.\run_f5_auth.ps1` runs the six cases, including "a wrong key must be ref
 "ignoring ATR must be gated".
 
 **A namespace you can actually look at (§8.53)**: `-nsfile F:\x.img` turns the namespace into
-that file (geometry = file size, write-back on FLUSH), so bytes a Linux host writes are
-directly visible on the Windows side:
+that file. Its size determines the exported capacity. Flush and FUA persist data for
+independent readback on Windows.
 
 ```powershell
 # Windows: the target uses a file as its namespace (-serve 0 = unlimited controllers)

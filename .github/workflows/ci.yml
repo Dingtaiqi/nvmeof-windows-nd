@@ -12,7 +12,8 @@
 #    run_auth.ps1  - DH-HMAC-CHAP, which needs only bcrypt/wincrypt (test_auth.cpp
 #                    does not include the NetworkDirect headers).
 #
-#  The other eight (f1/f3/f4/f5/f5_auth/f6/f7/stag) need a real RoCE adapter and
+#  F5 file-target regression runs with the software peer and pinned NetworkDirect SDK.
+#  Hardware suites (f1/f3/f4/f5/f5_auth/f6/f7/stag) need a real RoCE adapter and
 #  the NetworkDirect SDK, which is not part of this repository (it comes from the
 #  WDK/Windows SDK or a NIC vendor's ND provider - see README).  Pretending to run
 #  them here would produce a green check that means nothing, so this file does not
@@ -184,6 +185,22 @@ jobs:
       - name: Validate NDK completion handling in C and C++
         shell: pwsh
         run: ./src/run_wire.ps1 -Suite ndk
+
+      - name: Windows file target and software RDMA peer
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'networkdirect-2.0.1.zip'
+          $kit = Join-Path $env:RUNNER_TEMP 'networkdirect-2.0.1'
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/networkdirect/2.0.1/networkdirect.2.0.1.nupkg' -OutFile $package
+          if ((Get-FileHash $package).Hash -ne '3487C4F7C4CFF89A5B3C515FCD77313F2771DBC2F54982C4060405906C95ADD5') {
+            throw 'NetworkDirect SDK checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $package -DestinationPath $kit
+          & .\src\run_f5.ps1 -BuildOnly -NetworkDirectSdk $kit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & .\src\f5_interop.exe -simconnect
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/ndk/test_windows_peer.py src/f5_interop.exe
 
       # Run a suite, print everything it said, and on failure turn the tail of the
       # output into annotations - see the header for why annotations and not just the

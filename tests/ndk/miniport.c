@@ -36,7 +36,12 @@ typedef struct {
     NDK_SGE receive;
     PVOID recvContext;
     USHORT qid;
+    struct _QA_STREAM* stream;
 } QA_QP;
+typedef struct {
+    NDK_CONNECTOR connector;
+    nvmeof_rdma_accept_pd reply;
+} QA_CONNECTOR;
 
 static NTSTATUS QaClose(NDK_OBJECT_HEADER* obj, NDK_FN_CLOSE_COMPLETION cb, PVOID context)
 {
@@ -91,12 +96,14 @@ static PUCHAR QaResolve(QA_PD* pd, ULONG key, ULONGLONG addr, ULONG len, ULONG a
     return NULL;
 }
 
-static ULONG QaFault(VOID)
+#include "peer.h"
+
+static ULONG QaSetting(PWSTR name)
 {
     ULONG value = 0, fallback = 0;
     RTL_QUERY_REGISTRY_TABLE query[2] = {0};
     query[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
-    query[0].Name = L"CorruptNextRead";
+    query[0].Name = name;
     query[0].EntryContext = &value;
     query[0].DefaultType = REG_DWORD | (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT);
     query[0].DefaultData = &fallback;
@@ -160,7 +167,7 @@ static USHORT QaExecute(QA_QP* q, PUCHAR s, PUCHAR c)
     ULONG blocks = nvmeof_rd16(s + 48) + 1u;
     if (lba >= QA_BLOCKS || blocks > QA_BLOCKS - lba || len != blocks * 512u) return 0x80;
     if (s[0] == NVMEOF_OPC_READ) {
-        ULONG fault = QaFault();
+        ULONG fault = QaSetting(L"CorruptNextRead");
         if (fault && (ULONG)InterlockedExchange(&lastFault, (LONG)fault) != fault)
             nvmeof_wr16(c + 12, (USHORT)(1 + nvmeof_rd16(s + 2)));
         RtlCopyMemory(data, media + (SIZE_T)lba * 512, len);
@@ -189,7 +196,12 @@ static NTSTATUS QaSend(NDK_QP* qp, PVOID ctx, const NDK_SGE* sge, ULONG n, ULONG
     RtlZeroMemory(c, 16);
     nvmeof_wr16(c + 12, nvmeof_rd16(s + 2));
     nvmeof_wr16(c + 10, q->qid);
-    nvmeof_wr16(c + 14, (USHORT)(QaExecute(q, s, c) << 1));
+    if (q->stream) {
+        NTSTATUS st = QaPeerSend(q, s, c);
+        if (!NT_SUCCESS(st)) return st;
+    } else {
+        nvmeof_wr16(c + 14, (USHORT)(QaExecute(q, s, c) << 1));
+    }
     cq->wc[0].RequestContext = q->recvContext; // receive first, both in one poll
     cq->wc[0].BytesTransferred = 16;
     cq->wc[1].RequestContext = ctx;
@@ -198,8 +210,13 @@ static NTSTATUS QaSend(NDK_QP* qp, PVOID ctx, const NDK_SGE* sge, ULONG n, ULONG
     return STATUS_SUCCESS;
 }
 static VOID QaFlush(NDK_QP* qp) { ((QA_QP*)qp)->recvContext = NULL; }
+static NTSTATUS QaCloseQp(NDK_OBJECT_HEADER* obj, NDK_FN_CLOSE_COMPLETION cb, PVOID ctx)
+{
+    QaStreamClose(((QA_QP*)obj)->stream);
+    return QaClose(obj, cb, ctx);
+}
 static const NDK_QP_DISPATCH qpTable = {
-    .NdkCloseQp = QaClose, .NdkFlush = QaFlush, .NdkReceive = QaReceive, .NdkSend = QaSend
+    .NdkCloseQp = QaCloseQp, .NdkFlush = QaFlush, .NdkReceive = QaReceive, .NdkSend = QaSend
 };
 static ULONG QaPoll(NDK_CQ* cq, NDK_RESULT* results, ULONG size)
 {
@@ -236,7 +253,24 @@ static NTSTATUS QaConnect(NDK_CONNECTOR* con, NDK_QP* qp, const PSOCKADDR src, U
     UNREFERENCED_PARAMETER(con); UNREFERENCED_PARAMETER(cb); UNREFERENCED_PARAMETER(ctx);
     if (!ir || !orl || sl != sizeof(SOCKADDR_IN) || dl != sl || src->sa_family != AF_INET ||
         dest->sa_family != AF_INET || len != 32 || nvmeof_rd16(pd) != 0) return STATUS_INVALID_PARAMETER;
-    ((QA_QP*)qp)->qid = nvmeof_rd16((PUCHAR)pd + 2);
+    QA_QP* q = (QA_QP*)qp;
+    QA_CONNECTOR* c = (QA_CONNECTOR*)con;
+    q->qid = nvmeof_rd16((PUCHAR)pd + 2);
+    c->reply.crqsize = 8;
+    ULONG port = QaSetting(L"TestPeerLoopbackPort");
+    if (port) {
+        if (port > 65535) return STATUS_INVALID_PARAMETER;
+        q->stream = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QA_STREAM), QA_TAG);
+        if (!q->stream) return STATUS_INSUFFICIENT_RESOURCES;
+        NTSTATUS st = QaStreamOpen(q->stream, (USHORT)port);
+        if (!NT_SUCCESS(st)) return st;
+        RtlCopyMemory(q->stream->frame, pd, len);
+        st = QaTransfer(q->stream, len, TRUE);
+        if (!NT_SUCCESS(st)) return st;
+        st = QaTransfer(q->stream, sizeof(c->reply), FALSE);
+        if (!NT_SUCCESS(st)) return st;
+        RtlCopyMemory(&c->reply, q->stream->frame, sizeof(c->reply));
+    }
     return STATUS_SUCCESS;
 }
 static NTSTATUS QaConnData(NDK_CONNECTOR* con, ULONG* ir, ULONG* ord, PVOID pd, ULONG* size)
@@ -245,8 +279,7 @@ static NTSTATUS QaConnData(NDK_CONNECTOR* con, ULONG* ir, ULONG* ord, PVOID pd, 
     if (*size < 32) return STATUS_BUFFER_TOO_SMALL;
     *ir = *ord = 1;
     *size = 32;
-    RtlZeroMemory(pd, 32);
-    nvmeof_wr16((PUCHAR)pd + 2, 8);
+    RtlCopyMemory(pd, &((QA_CONNECTOR*)con)->reply, sizeof(nvmeof_rdma_accept_pd));
     return STATUS_SUCCESS;
 }
 static NTSTATUS QaConnected(NDK_CONNECTOR* c, NDK_FN_DISCONNECT_EVENT_CALLBACK dc, PVOID dctx,
@@ -285,7 +318,7 @@ static NTSTATUS QaCreateCq(NDK_ADAPTER* a, ULONG depth, NDK_FN_CQ_NOTIFICATION_C
 static NTSTATUS QaCreateConnector(NDK_ADAPTER* a, NDK_FN_CREATE_COMPLETION cb, PVOID ctx, NDK_CONNECTOR** out)
 {
     UNREFERENCED_PARAMETER(a); UNREFERENCED_PARAMETER(cb); UNREFERENCED_PARAMETER(ctx);
-    *out = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(**out), QA_TAG);
+    *out = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QA_CONNECTOR), QA_TAG);
     if (!*out) return STATUS_INSUFFICIENT_RESOURCES;
     (*out)->Dispatch = &conTable;
     return STATUS_SUCCESS;
