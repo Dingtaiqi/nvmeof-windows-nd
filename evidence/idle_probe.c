@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* idle_probe.c - user-mode reproducer for the kernel transport's send failure.
  *
  * It speaks the same wire protocol as src/driver/nvmeof_tcpk.c (the PDU layer

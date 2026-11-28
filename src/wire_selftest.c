@@ -439,6 +439,44 @@ static void test_cqe_layout(void) {
     }
 }
 
+static void test_rdma_namespace_geometry(void) {
+    uint8_t id[NVMEOF_IDENTIFY_SIZE] = {0};
+    uint64_t blocks = 0;
+    uint32_t bytes = 0;
+    // Wire offsets from Identify Namespace, independent of the parser.
+    nvmeof_wr64(id, 98304);
+    id[130] = 9;
+    CHECK(nvmeof_rdma_ns_geometry(id, &blocks, &bytes) && blocks == 98304 && bytes == 512,
+          "512-byte format with zero metadata");
+    id[130] = 12;
+    CHECK(nvmeof_rdma_ns_geometry(id, &blocks, &bytes) && blocks * bytes == 402653184,
+          "4Kn size is byte 2 of the selected LBA format");
+    id[130] = 9;
+    id[25] = 17;
+    id[26] = 0x21;
+    id[128 + 17 * 4 + 2] = 12;
+    CHECK(nvmeof_rdma_ns_geometry(id, &blocks, &bytes) && bytes == 4096,
+          "split FLBAS fields select format 17 over format zero");
+    nvmeof_wr16(id + 128 + 17 * 4, 8);
+    CHECK(!nvmeof_rdma_ns_geometry(id, &blocks, &bytes) && !blocks && !bytes,
+          "separate metadata needs a metadata-aware transport");
+    id[26] |= 0x10;
+    CHECK(!nvmeof_rdma_ns_geometry(id, &blocks, &bytes), "extended LBA metadata is unsupported");
+    nvmeof_wr16(id + 128 + 17 * 4, 0);
+    id[25] = 16;
+    CHECK(!nvmeof_rdma_ns_geometry(id, &blocks, &bytes), "format index exceeds NLBAF");
+    id[26] = 0;
+    id[130] = 0;
+    CHECK(!nvmeof_rdma_ns_geometry(id, &blocks, &bytes), "empty LBA format");
+    id[130] = 32;
+    CHECK(!nvmeof_rdma_ns_geometry(id, &blocks, &bytes), "unsupported data size exponent");
+    id[130] = 12;
+    nvmeof_wr64(id, 0);
+    CHECK(!nvmeof_rdma_ns_geometry(id, &blocks, &bytes), "empty namespace");
+    nvmeof_wr64(id, (UINT64_MAX >> 12) + 1);
+    CHECK(!nvmeof_rdma_ns_geometry(id, &blocks, &bytes), "capacity exceeds u64 bytes");
+}
+
 static void test_identify_offsets(void) {
     // The anchors this implementation depends on.  A target that disagrees with
     // any of these is either non-conformant or talking to a struct we got
@@ -609,6 +647,10 @@ int main(void) {
     test_connect_data();
     test_cqe_layout();
     test_identify_offsets();
+    test_rdma_namespace_geometry();
+    CHECK(nvmeof_queue_pairs(0) == 1, "one submission/completion pair");
+    CHECK(nvmeof_queue_pairs(0x00010007u) == 2, "completion count limits RDMA queue pairs");
+    CHECK(nvmeof_queue_pairs(0x00070001u) == 2, "submission count limits RDMA queue pairs");
     test_golden_capsules();
 
     if (g_failures) {

@@ -958,6 +958,8 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
     // behaviour that is correct, so: assert when the peer is ours, observe when it is not.
     const bool peerIsOurs = (strcmp(connectNqn, "nqn.2024-01.local.rdma:windows-nd") == 0);
     if (discover) wantQueues = 0;
+    else if (wantQueues < 1) { printf("at least one I/O queue is required\n"); return 1; }
+    else if (wantQueues > (int)kMaxIoQueues) wantQueues = kMaxIoQueues;
     printf("=== F5 INITIATOR %s -> %s:%u%s\n", localIp, serverIp, port,
            discover ? "   [discovery]" : "");
     printf("    subnqn  '%s'\n    hostnqn '%s'\n", connectNqn, hostnqn);
@@ -981,9 +983,6 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
     // and then using one is the host-side version of the same lie as a target that
     // grants more queues than it has (DESIGN 8.47).
     Queue io[kMaxIoQueues];
-    for (uint16_t i = 0; i < kMaxIoQueues; i++) {
-        if (!io[i].create(&dev, (uint16_t)(i + 1))) return 1;
-    }
 
     // ---- 1. RDMA-CM connection, with private data filled as Linux fills it ----
     //
@@ -1454,7 +1453,7 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
     // `nvme discover` never looks for any.
     uint32_t nsid = 0;
     uint64_t nsze = 0;
-    uint8_t  lbads = 0;
+    uint32_t blockSize = 0;
     if (!discover) {
         uint8_t* list = dev.region(kIdOff + NVMEOF_IDENTIFY_SIZE);
         fabricHeader(cap, NVMEOF_OPC_IDENTIFY, ++cid, 0);
@@ -1478,17 +1477,17 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
                              NVMEOF_IDENTIFY_SIZE, dev.rkey);
         bool sent = submitCommand(admin, dev, cap, &c, kWaitMs);
         bool ok = sent && statusOk(c.status);
-        if (ok) {
-            nsze = nvmeof_rd64(idb + NVMEOF_ID_NS_OFF_NSZE);
-            // lbaf[0].ds is the low byte of the 4-byte entry at lbaf[0]; the
-            // format's metadata size sits in the upper two bytes.
-            lbads = (uint8_t)(nvmeof_rd32(idb + NVMEOF_ID_NS_OFF_LBAF) & 0xff);
-            if (lbads < 9) lbads = 9;   // only format 0 is described here
-        }
+        bool geometryOk = ok && nvmeof_rdma_ns_geometry(idb, &nsze, &blockSize);
         char d[160];
-        sprintf_s(d, "nsze=%llu blocks, lbaf[0].ds=%u (%u B)", (unsigned long long)nsze,
-                  lbads, 1u << lbads);
-        Report("Identify CNS 0 (namespace geometry)", ok && nsze != 0, d);
+        if (ok) {
+            sprintf_s(d, "nsze=%llu blocks, flbas=0x%02X, logical sector=%u B",
+                      (unsigned long long)nvmeof_rd64(idb), idb[NVMEOF_ID_NS_OFF_FLBAS], blockSize);
+        }
+        Report("Identify CNS 0 (namespace geometry)", geometryOk, ok ? d : "Identify failed");
+        if (!geometryOk) {
+            dev.close(&admin, io, kMaxIoQueues);
+            return g_failures;
+        }
         // The namespace-side half of the deallocate promise.  ONCS.DSM says "send me
         // a deallocate"; NSFEAT bit 0 says "a deallocated block reads as something
         // defined".  A host wants both before it enables discard on the namespace, so
@@ -1601,14 +1600,14 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
     // ---- 6. Set Features: Number of Queues, KATO, Keep Alive ----
     // Skipped for a discovery controller: the kernel host does not ask a discovery
     // controller for I/O queues, and it never creates any for one.
-    uint16_t granted = 0;
+    uint32_t granted = 0;
     if (!discover) {
         fabricHeader(cap, NVMEOF_OPC_SET_FEATURES, ++cid, 0);
         nvmeof_wr32(cap + 40, NVMEOF_FID_NUM_QUEUES);
         nvmeof_wr32(cap + 44, (uint32_t)((wantQueues - 1) & 0xffff) |
                               ((uint32_t)((wantQueues - 1) & 0xffff) << 16));
         bool sent = submitCommand(admin, dev, cap, &c, kWaitMs);
-        granted = (uint16_t)((c.result & 0xffff) + 1);
+        if (sent && statusOk(c.status)) granted = nvmeof_queue_pairs((uint32_t)c.result);
         char d[96];
         sprintf_s(d, "asked for %d, granted %u", wantQueues, granted);
         Report("Set Features: Number of Queues", sent && statusOk(c.status), d);
@@ -1809,10 +1808,13 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
     // answered): a host that creates a queue the target does not have gets a dead
     // connection, and on a real host that is a controller that never becomes ready.
     int ioUp = 0;
-    int nIoWanted = (wantQueues < (int)kMaxIoQueues) ? wantQueues : (int)kMaxIoQueues;
-    if (granted > 0 && nIoWanted > (int)granted) nIoWanted = (int)granted;
+    int nIoWanted = wantQueues < (int)granted ? wantQueues : (int)granted;
     for (int qi = 0; qi < nIoWanted; qi++) {
         Queue& q = io[qi];
+        if (!q.create(&dev, (uint16_t)(qi + 1))) {
+            Report("create negotiated I/O queue pair", false, nullptr);
+            break;
+        }
         nvmeof_rdma_request_pd pd;
         // The 4th field is the controller id, and THIS is where it travels for an
         // I/O queue: `struct nvmf_connect_command` has no cntlid field, the CM
@@ -1868,11 +1870,15 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
     //
     // Placed with the other early modes, before the self-tests, because those write
     // to the namespace - and the namespace may be somebody's 1 TB disk.
+    if (!discover && ioUp == 0) {
+        dev.close(&admin, io, kMaxIoQueues);
+        return g_failures ? g_failures : 1;
+    }
     if (g_iscsiPort && nsid && nsze) {
         printf("\n-- iSCSI BRIDGE\n");
         printf("    backend : NVMe-oF namespace nsid=%u, %llu blocks x %u B = %.2f GiB\n",
-               nsid, (unsigned long long)nsze, 1u << lbads,
-               (double)nsze * (1u << lbads) / 1073741824.0);
+               nsid, (unsigned long long)nsze, blockSize,
+               (double)nsze * blockSize / 1073741824.0);
         printf("    identity: serial '%s', model '%s'\n", g_foreignSerial, g_foreignModel);
         printf("    access  : %s\n", g_iscsiReadWrite ? "READ-WRITE (-iscsirw)"
                                                           : "READ-ONLY (default)");
@@ -1884,7 +1890,7 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
             dev.close(nullptr, nullptr, 0);
             return 1;
         }
-        NvmeIscsiBackend backend(io[0], admin, dev, nsid, nsze, 1u << lbads, cap, &cid, &c,
+        NvmeIscsiBackend backend(io[0], admin, dev, nsid, nsze, blockSize, cap, &cid, &c,
                                  dev.region(kIscsiOff), g_iscsiReadWrite,
                                  NVMEOF_KATO_DEFAULT);
         std::vector<uint8_t> scratch(kIscsiBytes);
@@ -1926,7 +1932,7 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
     // is the mode that exists purely to answer "what is this, and is it the disk I
     // think it is".
     if (g_survey && nsid && nsze) {
-        int rc = surveyDisk(io[0], dev, nsid, nsze, 1u << lbads, cap, cid, c);
+        int rc = surveyDisk(io[0], dev, nsid, nsze, blockSize, cap, cid, c);
         for (uint16_t q = 0; q < kMaxIoQueues; q++) io[q].destroy();
         dev.close(nullptr, nullptr, 0);
         printf("\ninitiator failures: %d\n", g_failures + rc);
@@ -1947,11 +1953,6 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
     // volume tool that runs an I/O self-test on the volume is not a volume tool.
     if ((g_dumpFile || g_pushFile) && nsid && nsze) {
         const uint32_t chunkBlocks = 128;                 // 64 KiB at 512 B
-        // The namespace's logical block size, straight out of Identify
-        // (`lbaf[0].ds` -> lbads).  A volume move that assumed 512 would corrupt any
-        // namespace with a different format, and this runs before the I/O section
-        // that declares its own copy.
-        uint32_t blockSize = 1u << lbads;
         if (blockSize != 512 && blockSize != 4096) {
             printf("\n-- volume mode: namespace reports a %u-byte logical block, which "
                    "this initiator does not move\n", blockSize);
@@ -2064,11 +2065,10 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
 
     // ---- 8. I/O: write, read back, compare; then Flush ----
     if (ioUp && nsid && nsze) {
-        uint32_t blockSize = 1u << lbads;
         if (blocks == 0) blocks = 8;
         if (blocks > nsze) blocks = (uint32_t)nsze;
+        if (blocks > (1024u * 1024) / blockSize) blocks = (1024u * 1024) / blockSize;
         uint32_t bytes = blocks * blockSize;
-        if (bytes > 1024u * 1024) { bytes = 1024u * 1024; blocks = bytes / blockSize; }
         uint8_t* buf = dev.region(kXferOff);
         for (uint32_t i = 0; i < bytes; i++) buf[i] = (uint8_t)((i * 31u + 7u) ^ 0x5A);
 
@@ -2140,16 +2140,14 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
     // It is also what tests the target's I/O receive RING: with a single Receive
     // armed, the second and later capsules of a burst are lost, and the loss shows
     // up as a timeout on the host rather than as an error on the target.
-    if (ioUp && nsid && nsze) {
+    if (ioUp && nsid && nsze >= kSqDepth) {
         // Exactly the window the target advertises (crqsize = 32): a host is
         // entitled to use all of it, so the test does.  The old ring held 8 and
         // this burst would have lost 24 capsules - silently, on the target side.
         const int kFlight = (int)kSqDepth;
-        uint32_t blockSize = 1u << lbads;
         uint32_t pblocks = 8;
-        uint32_t pbytes = pblocks * blockSize;
         if (pblocks * kFlight > nsze) pblocks = (uint32_t)(nsze / kFlight);
-        pbytes = pblocks * blockSize;
+        uint32_t pbytes = pblocks * blockSize;
 
         // One response buffer per in-flight command.  Posting kFlight Receives into
         // ONE 16-byte buffer would have every answer overwrite the previous one,
@@ -2239,8 +2237,7 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
     // connection log.  Each queue gets its own capsule buffer, its own response
     // buffer and its own result check, so a target that mixes queues up (or serves
     // one queue's completion with another's data) fails here and nowhere else.
-    if (ioUp > 1 && nsid && nsze) {
-        uint32_t blockSize = 1u << lbads;
+    if (ioUp > 1 && nsid && nsze >= (uint32_t)ioUp) {
         uint32_t qblocks = 8;
         if ((uint64_t)qblocks * ioUp > nsze) qblocks = (uint32_t)(nsze / ioUp);
         uint32_t qbytes = qblocks * blockSize;
@@ -3205,7 +3202,7 @@ static bool targetAdmin(Queue& q, Device& d, F5State& st, int slot) {
         } else switch (fid) {
         case NVMEOF_FID_NUM_QUEUES:
             if (isSet) {
-                uint16_t want = (uint16_t)((cdw11 & 0xffff) + 1);
+                uint32_t want = nvmeof_queue_pairs(cdw11);
                 // Grant only what this target can actually serve: the answer here is
                 // the contract, and the target really owns kMaxIoQueues queue pairs,
                 // capsule rings and slot tables - see kMaxIoQueues.  Answering a
@@ -4164,7 +4161,8 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
         for (int qi = 0; qi < (int)kMaxIoQueues && !stop; qi++) {
             if (!ioConnected[qi] || ioDead[qi]) continue;
             ND2_RESULT r = {};
-            if (!io[qi].poll(&r)) continue;
+            // Time individual provider completions in diagnostic mode.
+            if (!io[qi].poll(&r, !g_nvmeTiming)) continue;
             uintptr_t ictx    = (uintptr_t)r.RequestContext;
             uintptr_t capBase = CTX_IO_CAP_BASE + (uintptr_t)qi * kCapSlots;
             uintptr_t datBase = CTX_DATA_BASE   + (uintptr_t)qi * kCapSlots;
@@ -4393,8 +4391,11 @@ static void WINAPI svcMain(DWORD, LPSTR*) {
     SetServiceStatus(g_ssh, &g_ss);
 }
 
+#include "f5_simconnect.h"
+
 int main(int argc, char** argv) {
     g_startTick = GetTickCount64();
+    if (argc == 2 && strcmp(argv[1], "-simconnect") == 0) return f5sim::run();
     // -checkconfig <path>: validate a config file and stop.  Handled HERE, before the mode
     // is looked at, because it is a mode-less diagnostic: the option parser rejects anything
     // whose argv[1] is not -target/-initiator/-genkey/..., so an option placed there never
@@ -4607,6 +4608,7 @@ int main(int argc, char** argv) {
                "\n"
                "  %s -genkey    [sha256|sha384|sha512]     print a fresh DHHC-1 key\n"
                "  %s -authselftest                         DH-HMAC-CHAP self-test\n"
+               "  %s -simconnect                           in-process RDMA connection self-test\n"
                "\n"
                "  The default subnqn is this project's own target.  For Linux use the\n"
                "  subsystem NQN that linux/nvmet_setup.sh created, e.g.\n"
@@ -4628,7 +4630,7 @@ int main(int argc, char** argv) {
                "  controller after one goes away.  Left at 20 s the self-tests behave\n"
                "  as they always have; a controller reset (`nvme reset`) reconnects on\n"
                "  the kernel's own schedule, so the interop battery raises it.\n",
-               argv[0], argv[0], argv[0], argv[0]);
+               argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
     setvbuf(stdout, nullptr, _IONBF, 0);

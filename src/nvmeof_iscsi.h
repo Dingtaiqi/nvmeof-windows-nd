@@ -237,6 +237,12 @@ static inline void iscsi_wr64(uint8_t* p, uint64_t v) {
     iscsi_wr32(p, (uint32_t)(v >> 32)); iscsi_wr32(p + 4, (uint32_t)v);
 }
 
+static inline void iscsiBuildReadCapacity10(uint8_t out[8], uint64_t blocks, uint32_t blockBytes) {
+    uint64_t last = blocks - 1;
+    iscsi_wr32(out, last > UINT32_MAX ? UINT32_MAX : (uint32_t)last);
+    iscsi_wr32(out + 4, blockBytes);
+}
+
 // The iSCSI data segment is padded to a multiple of four bytes, and this one line is
 // the rule that broke the RECEIVE path once (an unpadded 127-byte login text left a
 // byte in the stream and shifted every following PDU) and the SEND path once (a
@@ -1904,9 +1910,7 @@ inline bool IscsiTarget::handleScsi(IscsiBackend& be, const IscsiBhs& bhs,
 
     case 0x25: {                             // READ CAPACITY(10)
         uint8_t out[8];
-        uint64_t last = nblocks - 1;
-        iscsi_wr32(out, (uint32_t)last);
-        iscsi_wr32(out + 4, bs);
+        iscsiBuildReadCapacity10(out, nblocks, bs);
         if (!sendDataIn(bhs.itt(), out, 8, 0, 0, true)) return false;
         return sendScsiRsp(bhs.itt(), SCSI_STATUS_GOOD, nullptr, 0, 0, false);
     }

@@ -131,6 +131,7 @@ struct Device {
     OVERLAPPED        ov = {};      // registrations (used by Device::open)
     uint8_t*          reg = nullptr;
     size_t            regSize = 0;
+    uint32_t          lkey = 0;      // local token for this registration
     uint32_t          rkey = 0;      // remote token for the whole region
 
     uint8_t* region(size_t off) { return reg + off; }
@@ -186,6 +187,7 @@ struct Device {
                           ND_MR_FLAG_RDMA_READ_SINK, &ov);
         if (hr == ND_PENDING) hr = waitOverlapped(mr, kWaitMs);
         if (!ndOk(hr)) { char b[64]; printf("Register %s\n", ndStr(hr, b, sizeof(b))); return false; }
+        lkey = mr->GetLocalToken();
         // The token a peer uses: see the note on ndWireKey above.
         const uint32_t rawToken = mr->GetRemoteToken();
         rkey = g_publishRawRkey ? rawToken : ndWireKey(rawToken);
@@ -229,6 +231,11 @@ struct Queue {
     uint16_t             qid = 0;
     uint64_t             posted = 0;    // commands sent/received on this queue
 
+    static constexpr ULONG kCompletionBatch = 8;
+    ND2_RESULT           ready[kCompletionBatch] = {};
+    ULONG                readyNext = 0;
+    ULONG                readyCount = 0;
+
     bool create(Device* d, uint16_t queueId) {
         dev = d; qid = queueId;
         event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
@@ -251,6 +258,8 @@ struct Queue {
         if (conn) { conn->Disconnect(&ov); waitOverlapped(conn, 1500); }
         if (qp) { qp->Release(); qp = nullptr; }
         if (cq) { cq->Release(); cq = nullptr; }
+        readyNext = readyCount = 0;
+        stashCount = 0;
         if (conn) { conn->Release(); conn = nullptr; }
         if (event) { CloseHandle(event); event = nullptr; }
     }
@@ -383,7 +392,7 @@ struct Queue {
                 }
             }
             ND2_RESULT r = {};
-            if (cq->GetResults(&r, 1) == 1) {
+            if (poll(&r)) {
                 if (expect && r.RequestContext != expect) {
                     if (stashCount < kStashSlots) {
                         stash[stashCount++] = r;
@@ -402,10 +411,18 @@ struct Queue {
             SwitchToThread();
         }
     }
-    // Non-blocking variant, for an event loop that polls several queues.
-    bool poll(ND2_RESULT* out) {
+    // Read several available CQEs at once while dispatching only one per
+    // event-loop turn. Both polling and context waits drain these CQEs first.
+    bool poll(ND2_RESULT* out, bool batch = false) {
         if (!cq) return false;
-        return cq->GetResults(out, 1) == 1;
+        if (readyNext == readyCount) {
+            if (!batch) return cq->GetResults(out, 1) == 1;
+            readyNext = 0;
+            readyCount = cq->GetResults(ready, kCompletionBatch);
+            if (readyCount == 0) return false;
+        }
+        *out = ready[readyNext++];
+        return true;
     }
 
     // One non-blocking check on an outstanding overlapped request.  Returns
@@ -425,12 +442,12 @@ struct Queue {
     // ---- two-sided ----
     bool postReceive(void* buf, ULONG len, void* ctx) {
         ND2_SGE s = {};
-        s.Buffer = buf; s.BufferLength = len; s.MemoryRegionToken = dev->mr->GetLocalToken();
+        s.Buffer = buf; s.BufferLength = len; s.MemoryRegionToken = dev->lkey;
         return ndOk(qp->Receive(ctx, &s, 1));
     }
     bool send(const void* buf, ULONG len, void* ctx) {
         ND2_SGE s = {};
-        s.Buffer = (void*)buf; s.BufferLength = len; s.MemoryRegionToken = dev->mr->GetLocalToken();
+        s.Buffer = (void*)buf; s.BufferLength = len; s.MemoryRegionToken = dev->lkey;
         return ndOk(qp->Send(ctx, &s, 1, 0));
     }
     // ---- one-sided ----
@@ -440,12 +457,12 @@ struct Queue {
     // passes the key exactly as it came off the wire.
     bool read(void* local, ULONG len, uint64_t remoteAddr, uint32_t remoteKey, void* ctx) {
         ND2_SGE s = {};
-        s.Buffer = local; s.BufferLength = len; s.MemoryRegionToken = dev->mr->GetLocalToken();
+        s.Buffer = local; s.BufferLength = len; s.MemoryRegionToken = dev->lkey;
         return ndOk(qp->Read(ctx, &s, 1, remoteAddr, ndWireKey(remoteKey), 0));
     }
     bool write(const void* local, ULONG len, uint64_t remoteAddr, uint32_t remoteKey, void* ctx) {
         ND2_SGE s = {};
-        s.Buffer = (void*)local; s.BufferLength = len; s.MemoryRegionToken = dev->mr->GetLocalToken();
+        s.Buffer = (void*)local; s.BufferLength = len; s.MemoryRegionToken = dev->lkey;
         return ndOk(qp->Write(ctx, &s, 1, remoteAddr, ndWireKey(remoteKey), 0));
     }
 };
@@ -456,6 +473,7 @@ inline void Device::close(Queue* adminQ, Queue* ioQ, int nIo) {
     if (adminQ) adminQ->destroy();
     for (int i = 0; i < nIo; i++) if (ioQ) ioQ[i].destroy();
     if (mr) { mr->Deregister(&ov); waitOverlapped(mr, 1500); mr->Release(); mr = nullptr; }
+    lkey = 0;
     if (ovFile != INVALID_HANDLE_VALUE) { CloseHandle(ovFile); ovFile = INVALID_HANDLE_VALUE; }
     if (adapter) { adapter->Release(); adapter = nullptr; }
     if (event) { CloseHandle(event); event = nullptr; }

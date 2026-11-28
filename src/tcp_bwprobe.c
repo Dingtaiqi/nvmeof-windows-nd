@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* tcp_bwprobe.c - raw loopback TCP bandwidth, no NVMe/TCP anywhere.
  *
  * Discriminates "the platform's loopback TCP is ~100 MB/s per stream" from "our

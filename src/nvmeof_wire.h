@@ -1200,6 +1200,7 @@ static inline const char* nvmeof_idc_str(const nvmeof_id_ctrl_buf* b, uint32_t o
 #define NVMEOF_ID_NS_OFF_FLBAS    26u   // u8, formatted LBA size index
 #define NVMEOF_ID_NS_OFF_NMIC     30u   // u8, multi-path capabilities
 #define NVMEOF_ID_NS_OFF_NSATTR   99u   // u8, namespace attributes
+#define NVMEOF_ID_NS_OFF_NGUID    104u  // NGUID followed by the EUI-64
 #define NVMEOF_ID_NS_OFF_LBAF     128u  // nvmeof_lbaf[nlbaf+1]
 
 // FLBAS does not hold the LBA format index in one piece: bits 3:0 are the low
@@ -1224,6 +1225,32 @@ typedef struct {
 } nvmeof_lbaf;
 
 NVMEOF_STATIC_ASSERT(sizeof(nvmeof_lbaf) == 4, "LBA format entry is 4 bytes");
+
+// Decode geometry for the data-only RDMA initiator. Its staging buffers
+// support logical sectors from 512 B through 4 KiB and byte capacities in u64.
+static inline int nvmeof_rdma_ns_geometry(const uint8_t* id, uint64_t* blocks, uint32_t* block_bytes) {
+    uint8_t flbas = id[NVMEOF_ID_NS_OFF_FLBAS];
+    unsigned index = (flbas & NVMEOF_ID_NS_FLBAS_LBA_MASK) |
+        ((flbas & NVMEOF_ID_NS_FLBAS_LBA_UMASK) >> NVMEOF_ID_NS_FLBAS_LBA_SHIFT);
+    const uint8_t* format = id + NVMEOF_ID_NS_OFF_LBAF + index * sizeof(nvmeof_lbaf);
+    uint8_t shift = format[offsetof(nvmeof_lbaf, ds)];
+    uint64_t count = nvmeof_rd64(id + NVMEOF_ID_NS_OFF_NSZE);
+    *blocks = 0;
+    *block_bytes = 0;
+    if (index > id[NVMEOF_ID_NS_OFF_NLBAF] || nvmeof_rd16(format) != 0 ||
+        shift < 9 || shift > 12 || count == 0 || count > (UINT64_MAX >> shift)) return 0;
+    *blocks = count;
+    *block_bytes = 1u << shift;
+    return 1;
+}
+
+// Number of Queues uses two zero-based fields in both CDW11 and result DW0.
+// A paired I/O queue consumes one submission queue and one completion queue.
+static inline uint32_t nvmeof_queue_pairs(uint32_t dw) {
+    uint32_t sq = dw & 0xffffu;
+    uint32_t cq = dw >> 16;
+    return 1u + (sq < cq ? sq : cq);
+}
 
 // ===========================================================================
 //  Discovery (NVMe-oF 1.0 §5.3; every number here is quoted from ref/linux_nvme.h)

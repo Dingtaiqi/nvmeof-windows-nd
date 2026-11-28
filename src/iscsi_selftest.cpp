@@ -591,6 +591,13 @@ static void test_config(void) {
 }
 
 int main(void) {
+    uint8_t capacity[8];
+    iscsiBuildReadCapacity10(capacity, 98304, 4096);
+    CHECK(iscsi_rd32(capacity) == 98303 && iscsi_rd32(capacity + 4) == 4096,
+          "READ CAPACITY(10) reports the last LBA and 4Kn sector size");
+    iscsiBuildReadCapacity10(capacity, UINT64_C(0x100000001), 512);
+    CHECK(iscsi_rd32(capacity) == UINT32_MAX && iscsi_rd32(capacity + 4) == 512,
+          "large namespace signals READ CAPACITY(16) without truncating its last LBA");
     printf("nvmeof_iscsi self-test\n");
     test_padding();
     test_bhs_accessors();

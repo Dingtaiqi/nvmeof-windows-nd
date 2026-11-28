@@ -806,15 +806,13 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
         Report("Identify Namespace", ok, nullptr);
         if (ok) {
             const uint8_t* id = dev.region(kIdNsOff);
-            nsBlocks = nvmeof_rd64(id + NVMEOF_ID_NS_OFF_NSZE);
-            uint8_t ds = id[NVMEOF_ID_NS_OFF_LBAF + 2];
-            blockSize = 1u << ds;
+            ok = nvmeof_rdma_ns_geometry(id, &nsBlocks, &blockSize) &&
+                 blockSize == kBlockSize && nsBlocks == kNsBlocks;
             char d[128];
-            sprintf_s(d, "nsze=%llu blocks, block size %u B (lbaf[0].ds=%u)",
-                      (unsigned long long)nsBlocks, blockSize, ds);
-            Report("namespace geometry read from the target",
-                   blockSize == kBlockSize && nsBlocks == kNsBlocks, d);
-        } else { admin.destroy(); io.destroy(); dev.close(nullptr, nullptr, 0); return g_failures; }
+            sprintf_s(d, "nsze=%llu blocks, block size %u B", (unsigned long long)nsBlocks, blockSize);
+            Report("namespace geometry read from the target", ok, d);
+        }
+        if (!ok) { admin.destroy(); io.destroy(); dev.close(nullptr, nullptr, 0); return g_failures; }
     }
 
     // ---- the I/O path itself ----
