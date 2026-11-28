@@ -28,7 +28,30 @@ public static class NvmeofScsi {
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CloseHandle(IntPtr h);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size, uint allocation, uint protection);
+    [DllImport("kernel32.dll")]
+    static extern bool VirtualFree(IntPtr address, UIntPtr size, uint freeType);
+
     public static string Send(int drive, byte[] cdb) {
+        uint transferred;
+        return Execute(drive, cdb, null, false, out transferred);
+    }
+
+    // READ/WRITE(10) against the isolated RAW test disk. Give SPT_DIRECT a
+    // page-aligned buffer and retain the port's actual transfer count on errors.
+    public static string Blocks(int drive, uint lba, byte[] data, bool write, bool fua, out uint transferred) {
+        if (data == null || data.Length == 0 || data.Length % 512 != 0 || data.Length > 1048576)
+            throw new ArgumentException("Expected 1 to 2048 whole test sectors");
+        int blocks = data.Length / 512;
+        byte[] cdb = { (byte)(write ? 0x2a : 0x28), (byte)(fua ? 8 : 0),
+                       (byte)(lba >> 24), (byte)(lba >> 16), (byte)(lba >> 8), (byte)lba,
+                       0, (byte)(blocks >> 8), (byte)blocks, 0 };
+        return Execute(drive, cdb, data, !write, out transferred);
+    }
+
+    static string Execute(int drive, byte[] cdb, byte[] data, bool read, out uint transferred) {
+        transferred = 0;
         if (cdb.Length > 16) throw new Exception("CDB longer than 16 bytes");
         string path = @"\\.\PhysicalDrive" + drive;
         IntPtr h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -40,19 +63,32 @@ public static class NvmeofScsi {
             s.Cdb = new byte[16];
             s.CdbLength = (byte)cdb.Length;
             Array.Copy(cdb, s.Cdb, cdb.Length);
-            s.DataIn = 0;
+            s.DataIn = (byte)(data == null ? 2 : (read ? 1 : 0));
             s.TimeOutValue = 120;
             int sz = Marshal.SizeOf(typeof(SPT_DIRECT));
             IntPtr buf = Marshal.AllocHGlobal(sz);
             try {
+                if (data != null) {
+                    s.DataTransferLength = (uint)data.Length;
+                    s.DataBuffer = VirtualAlloc(IntPtr.Zero, (UIntPtr)s.DataTransferLength, 0x3000, 4);
+                    if (s.DataBuffer == IntPtr.Zero) throw new OutOfMemoryException();
+                    if (!read) Marshal.Copy(data, 0, s.DataBuffer, data.Length);
+                }
                 Marshal.StructureToPtr(s, buf, false);
                 uint ret;
                 if (!DeviceIoControl(h, IOCTL_SCSI_PASS_THROUGH_DIRECT, buf, (uint)sz,
                                      buf, (uint)sz, out ret, IntPtr.Zero))
                     throw new Exception("DeviceIoControl: " + Marshal.GetLastWin32Error());
                 var r = (SPT_DIRECT)Marshal.PtrToStructure(buf, typeof(SPT_DIRECT));
+                transferred = r.DataTransferLength;
+                if (data != null && transferred > data.Length) throw new Exception("Invalid SCSI transfer size");
+                if (data != null && read && r.ScsiStatus == 0)
+                    Marshal.Copy(s.DataBuffer, data, 0, (int)transferred);
                 return "ScsiStatus=0x" + r.ScsiStatus.ToString("X2");
-            } finally { Marshal.FreeHGlobal(buf); }
+            } finally {
+                if (s.DataBuffer != IntPtr.Zero) VirtualFree(s.DataBuffer, UIntPtr.Zero, 0x8000);
+                Marshal.FreeHGlobal(buf);
+            }
         } finally { CloseHandle(h); }
     }
 }

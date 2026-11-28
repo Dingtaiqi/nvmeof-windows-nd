@@ -4,6 +4,10 @@
 // One PASSIVE-level worker owns the queues after attach. The paged namespace
 // survives a controller reconnect for the lifetime of the test driver image.
 #define RDSIM_BLOCKS (48u * 1024u * 1024u / 512u)
+#define RDSIM_PAGE_BYTES 4096u
+#define RDSIM_PAGES (RDSIM_BLOCKS * 512u / RDSIM_PAGE_BYTES)
+C_ASSERT(RDSIM_PAGES <= MAXUSHORT);
+C_ASSERT(RDSIM_BLOCKS * 512u % RDSIM_PAGE_BYTES == 0);
 #define RDSIM_SERIAL "NVMEOFRDSIM00000001"
 
 typedef struct {
@@ -13,29 +17,83 @@ typedef struct {
     BOOLEAN Open;
 } RDSIM_QUEUE;
 
+// Both images are RAM. Stable models controller media across a simulated
+// power loss; DirtyPages lists each changed page once between barriers.
+typedef struct {
+    UCHAR Visible[RDSIM_BLOCKS * 512u];
+    UCHAR Stable[RDSIM_BLOCKS * 512u];
+    ULONG DirtyBits[(RDSIM_PAGES + 31u) / 32u];
+    USHORT DirtyPages[RDSIM_PAGES];
+    ULONG DirtyCount;
+} RDSIM_MEDIA;
+
 static struct {
-    PUCHAR Media;
+    RDSIM_MEDIA* Media;
     RDSIM_QUEUE Admin, Io;
     USHORT Controller;
-    ULONG Flushes, Losses;
+    ULONG Flushes, Losses, PowerLosses, ErrorLbaPlusOne, FailedCompletions;
     ULONGLONG NextPoll;
-    BOOLEAN Offline;
+    BOOLEAN Offline, PowerOff;
 } g_sim;
+
+static VOID RdSimMarkDirty(ULONG offset, ULONG len)
+{
+    RDSIM_MEDIA* media = g_sim.Media;
+    ULONG last = (offset + len - 1u) / RDSIM_PAGE_BYTES;
+    for (ULONG page = offset / RDSIM_PAGE_BYTES; page <= last; ++page) {
+        ULONG mask = 1u << (page % 32u);
+        ULONG* word = &media->DirtyBits[page / 32u];
+        if ((*word & mask) == 0) {
+            *word |= mask;
+            media->DirtyPages[media->DirtyCount++] = (USHORT)page;
+        }
+    }
+}
+
+// All calls run on the same worker as I/O. Flush publishes dirty pages;
+// power loss restores those pages from the last committed image.
+static VOID RdSimDrainCache(BOOLEAN commit)
+{
+    RDSIM_MEDIA* media = g_sim.Media;
+    for (ULONG i = 0; i < media->DirtyCount; ++i) {
+        ULONG page = media->DirtyPages[i];
+        ULONG off = page * RDSIM_PAGE_BYTES;
+        if (commit) RtlCopyMemory(media->Stable + off, media->Visible + off, RDSIM_PAGE_BYTES);
+        else RtlCopyMemory(media->Visible + off, media->Stable + off, RDSIM_PAGE_BYTES);
+        media->DirtyBits[page / 32u] &= ~(1u << (page % 32u));
+    }
+    media->DirtyCount = 0;
+}
 
 static BOOLEAN RdSimOnline(VOID)
 {
     ULONGLONG now = KeQueryInterruptTime();
     if (now >= g_sim.NextPoll) {
-        ULONG down = 0, fallback = 0;
-        RTL_QUERY_REGISTRY_TABLE values[2] = {0};
+        ULONG down = 0, powerOff = 0, errorLba = 0, fallback = 0;
+        RTL_QUERY_REGISTRY_TABLE values[4] = {0};
         values[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
         values[0].Name = L"LinkDown";
         values[0].EntryContext = &down;
         values[0].DefaultType = REG_DWORD | (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT);
         values[0].DefaultData = &fallback;
         values[0].DefaultLength = sizeof(fallback);
+        values[1] = values[0];
+        values[1].Name = L"PowerLoss";
+        values[1].EntryContext = &powerOff;
+        values[2] = values[0];
+        values[2].Name = L"ErrorLbaPlusOne";
+        values[2].EntryContext = &errorLba;
         NTSTATUS st = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, NVMEOFND_REG_KEY, values, NULL, NULL);
-        BOOLEAN offline = !NT_SUCCESS(st) || down != 0;
+        BOOLEAN offline = !NT_SUCCESS(st) || down != 0 || powerOff != 0;
+        if (NT_SUCCESS(st)) {
+            if (powerOff && !g_sim.PowerOff && g_sim.Media) {
+                NvmeofndTrace(L"SimRestoredPages", g_sim.Media->DirtyCount);
+                RdSimDrainCache(FALSE);
+                NvmeofndTrace(L"SimPowerLosses", ++g_sim.PowerLosses);
+            }
+            g_sim.PowerOff = powerOff != 0;
+            g_sim.ErrorLbaPlusOne = errorLba;
+        }
         if (offline && !g_sim.Offline) NvmeofndTrace(L"SimLinkLosses", ++g_sim.Losses);
         g_sim.Offline = offline;
         g_sim.NextPoll = now + 100 * 10000ULL;
@@ -51,11 +109,14 @@ static NTSTATUS RdSimOpen(USHORT qid, USHORT* controller, PVOID* out)
     if (qid > 1 || queue->Open) return STATUS_INVALID_DEVICE_STATE;
     if (!qid) {
         if (g_sim.Media == NULL) {
-            g_sim.Media = ExAllocatePool2(POOL_FLAG_PAGED, RDSIM_BLOCKS * 512u, NVMEOFND_TAG);
+            g_sim.Media = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(RDSIM_MEDIA), NVMEOFND_TAG);
             if (!g_sim.Media) return STATUS_INSUFFICIENT_RESOURCES;
             // The service key persists across boots; counters describe this RAM namespace.
             NvmeofndTrace(L"SimLinkLosses", 0);
             NvmeofndTrace(L"SimFlushes", 0);
+            NvmeofndTrace(L"SimPowerLosses", 0);
+            NvmeofndTrace(L"SimRestoredPages", 0);
+            NvmeofndTrace(L"SimFailedRwCompletions", 0);
             NvmeofndTrace(L"TraceControllerReopens", 0);
             NvmeofndTrace(L"TraceControllerReopenStatus", STATUS_SUCCESS);
         }
@@ -85,6 +146,7 @@ static UCHAR RdSimDescribe(UCHAR cns, ULONG nsid, PUCHAR data)
     if (cns == NVMEOF_ID_CNS_CTRL && nsid == 0) {
         RtlCopyMemory(data + NVMEOF_ID_CTRL_OFF_SN, RDSIM_SERIAL, sizeof(RDSIM_SERIAL)-1);
         RtlCopyMemory(data + NVMEOF_ID_CTRL_OFF_MN, "StorPort RDMA simulation", 24);
+        data[NVMEOF_ID_CTRL_OFF_VWC] = NVMEOF_CTRL_VWC_PRESENT;
         nvmeof_wr16(data + NVMEOF_ID_CTRL_OFF_CNTLID, g_sim.Controller);
         nvmeof_wr32(data + NVMEOF_ID_CTRL_OFF_IOCCSZ, 4);
         nvmeof_wr32(data + NVMEOF_ID_CTRL_OFF_SGLS, NVMEOF_CTRL_SGLS_KEYED);
@@ -116,6 +178,7 @@ static UCHAR RdSimTarget(RDSIM_QUEUE* queue, const nvmeof_sqe* sqe, PUCHAR mappe
     if (sqe->nsid != 1) return NVMEOF_SC_INVALID_NS;
     if (sqe->opcode == NVMEOF_OPC_FLUSH) {
         if (len) return NVMEOF_SC_INVALID_FIELD;
+        RdSimDrainCache(TRUE);
         NvmeofndTrace(L"SimFlushes", ++g_sim.Flushes);
         return 0;
     }
@@ -123,9 +186,24 @@ static UCHAR RdSimTarget(RDSIM_QUEUE* queue, const nvmeof_sqe* sqe, PUCHAR mappe
     ULONG lba = sqe->cdw10, blocks = (sqe->cdw12 & 0xffff) + 1;
     if (sqe->cdw11 || lba >= RDSIM_BLOCKS || blocks > RDSIM_BLOCKS - lba) return NVMEOF_SC_LBA_RANGE;
     if (!mapped || len != blocks * 512u) return NVMEOF_SC_SGL_INVALID_DATA;
-    PUCHAR media = g_sim.Media + lba * 512u;
-    if (sqe->opcode == NVMEOF_OPC_READ) RtlCopyMemory(mapped, media, len);
-    else RtlCopyMemory(media, mapped, len);
+    // A media error leaves the controller connected and this command untouched.
+    if (g_sim.ErrorLbaPlusOne > lba && g_sim.ErrorLbaPlusOne - lba <= blocks) return NVMEOF_SC_DATA_XFER_ERROR;
+    ULONG offset = lba * 512u;
+    PUCHAR visible = g_sim.Media->Visible + offset;
+    if (sqe->opcode == NVMEOF_OPC_READ) {
+        if (sqe->cdw12 & NVMEOFND_RW_FUA) {
+            RtlCopyMemory(g_sim.Media->Stable + offset, visible, len);
+            RtlCopyMemory(mapped, g_sim.Media->Stable + offset, len);
+        } else {
+            RtlCopyMemory(mapped, visible, len);
+        }
+    } else {
+        RtlCopyMemory(visible, mapped, len);
+        // FUA commits exactly the command's sectors, including an overwrite
+        // within a dirty page. Its neighbours can still be lost.
+        if (sqe->cdw12 & NVMEOFND_RW_FUA) RtlCopyMemory(g_sim.Media->Stable + offset, mapped, len);
+        else RdSimMarkDirty(offset, len);
+    }
     return 0;
 }
 

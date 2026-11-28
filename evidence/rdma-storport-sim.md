@@ -19,6 +19,24 @@ Windows Server 2025 x64 测试客机通过项目的 StorPort miniport 枚举到 
 
 另在 4 KiB、QD8、读写比例设为 70/30 的随机负载运行中断链。fio 报告 209,101 次读和 89,890 次写，设置断链到 fio 报错退出用时 587 ms。恢复后，控制器重建一次，另一份校验文件的全部 3,072 个块读回成功。该时间包括测试开关轮询、Windows I/O 与 fio 退出，不是命令延迟或硬件故障检测指标。
 
+## 易失写缓存与部分完成
+
+在更新后的模拟器中，48 MiB 命名空间使用两个内存映像，分别保存当前可读的数据和模拟介质已提交的数据。模拟掉电会恢复已提交的数据，重新启动 Windows 会重建两个映像。普通链路断开时两个映像均保留。每个发生过普通写入的 4 KiB 页只加入一次脏页列表，Flush 只复制列表内的页。FUA 按命令覆盖的逻辑扇区提交，边界上的其他扇区继续遵循原有的缓存状态。读 FUA 的处理依据 NVM 命令集的 Read 定义。[NVM Express 1.4c](https://nvmexpress.org/wp-content/uploads/NVM-Express-1_4c-2021.06.28-Ratified.pdf)
+
+在 Windows Server 2025（26100）上，安装后和重启后各运行了一轮。测试分别核对了初始内容、故障前的新内容和恢复后的预期内容。
+
+| 检查 | 观察结果 |
+|---|---|
+| 普通断链和模拟掉电 | 断链后未刷新的内容仍可读。掉电恢复了 3 个脏页，未提交扇区回到基线内容 |
+| 同页的 FUA 与普通写 | LBA 260 的 FUA 写和 LBA 262 的 FUA 读覆盖的数据均保留，相邻普通写按预期回滚 |
+| 显式 Flush | 恢复后重新写入并 Flush，再模拟掉电，脏页数为 0，写入内容保留 |
+| 正常文件刷新 | 在 NTFS 文件上调用 FileStream.Flush(true)，两轮的目标 Flush 计数均从 13 增至 14 |
+| 分块 I/O 出错 | 12 KiB 读和写被拆为三个 4 KiB 命令。第二个命令出错时，在 StorPort 通知处记录的完成长度均为 4,096 字节。独立读回显示仅写入前缀改变。断链时新请求的完成长度为 0 |
+| 文件系统回归 | 两轮中，重连后的 12 MiB 校验文件均通过 3,072 块 CRC32C 和整个文件的 SHA-256 校验 |
+| 排队写入和间隔刷新 | fio 3.41 以 windowsaio、direct=1、QD8 写入 2,048 个 4 KiB 块，每 32 块刷新并在结束时再刷新。fio 记录了 63 次周期同步，目标 Flush 计数增加 64。直接读回的 2,048 块全部通过校验 |
+
+上述缓存模式页由模拟构建提供。普通 TCP 构建也编译通过。部分完成长度的修正在共享 StorPort 路径上，运行时验证使用模拟构建。当前版本的已测签名 SYS 的 SHA-256 为 `1FE40DB420EBCBE62713FEAE4A840FB9171C2C6453BC1D6A516E116C2D2B93F7`。测试机没有 RDMA 适配器。
+
 ## 复现
 
 在装有 x64 MSVC 和 WDK 10.0.26100.0 的 Windows 编译机上运行以下命令。
@@ -33,6 +51,6 @@ src\driver\build_d2.cmd --rdma-sim --unsigned --optimized
 .\tools\test_rdma_storport_sim.ps1 -InitializeTestDisk -DriveLetter R -ResultDirectory C:\Lab\rdma-sim-results
 ```
 
-脚本使用 fio 的 windowsaio 引擎和直接 I/O，通过显式 SCSI 命令检查 Flush。卷级刷新在此配置下可能被 Windows 合并或省略。测试开关 `LinkDown` 位于测试服务自身的 `Parameters` 注册表子项。默认构建仍生成 NVMe/TCP 驱动，两种构建使用独立的服务和硬件 ID。
+脚本先在空白模拟盘上核对扇区内容，然后运行 fio 的 windowsaio 直接 I/O 测试，同时检查 Win32 文件刷新与显式 SCSI Flush。测试开关 `LinkDown` 位于测试服务自身的 `Parameters` 注册表子项。默认构建仍生成 NVMe/TCP 驱动，两种构建使用独立的服务和硬件 ID。
 
-本轮验证的测试签名 SYS 的 SHA-256 为 `592C387182D805BBD4C4E27F1088F5DB24B1FACFCF1309A58729A4A23F8CD112`。
+旧版测试（提交 6b5fda4）的签名 SYS 的 SHA-256 为 `592C387182D805BBD4C4E27F1088F5DB24B1FACFCF1309A58729A4A23F8CD112`。

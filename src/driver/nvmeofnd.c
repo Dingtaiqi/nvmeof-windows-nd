@@ -479,6 +479,16 @@ static const UCHAR g_Inquiry[36] = {
 // of reporting the error).
 static VOID NvmeofndComplete(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb, UCHAR SrbStatus)
 {
+#ifdef NVMEOFND_RDMA_SIM
+    // Capture the SRB at the miniport boundary. SCSI pass-through can echo the
+    // submitted buffer length when the SCSI status is CHECK CONDITION.
+    if (SrbStatus == SRB_STATUS_ERROR && Srb->Function == SRB_FUNCTION_EXECUTE_SCSI &&
+        (Srb->Cdb[0] == NVMEOFND_OPC_READ10 || Srb->Cdb[0] == NVMEOFND_OPC_WRITE10)) {
+        NvmeofndTrace(L"SimFailedRwBytes", Srb->DataTransferLength);
+        NvmeofndTrace(L"SimFailedRwOpcode", Srb->Cdb[0]);
+        NvmeofndTrace(L"SimFailedRwCompletions", ++g_sim.FailedCompletions);
+    }
+#endif
     Srb->SrbStatus = (UCHAR)(SrbStatus | (Srb->SrbStatus & SRB_STATUS_AUTOSENSE_VALID));
     StorPortNotification(RequestComplete, DeviceExtension, Srb);
 }
@@ -1289,6 +1299,7 @@ static VOID NvmeofndWorker(PVOID Context)
                 PSCSI_REQUEST_BLOCK srb = srbs[i];
                 if (NT_SUCCESS(st) || (standard && cmds[i].done)) {
                     if (cmds[i].status != 0) {
+                        srb->DataTransferLength = 0;
                         if (isReads[i]) {
                             NvmeofndSetSense(ext, srb, NVMEOFND_SENSE_MEDIUM_ERROR, 0x11, 0x00);
                         } else {
@@ -1307,6 +1318,7 @@ static VOID NvmeofndWorker(PVOID Context)
                     srb->ScsiStatus = NVMEOFND_STAT_GOOD;
                     NvmeofndComplete(ext, srb, SRB_STATUS_SUCCESS);
                 } else {
+                    srb->DataTransferLength = 0;
                     ext->TransportErrors++;
                     if (st == STATUS_DEVICE_NOT_READY || st == STATUS_DEVICE_BUSY ||
                         st == NVMEOF_TCPK_CONTROLLER_LOST ||
@@ -1685,6 +1697,7 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
         return;
     }
     if (!ext->Ready || Eng == NULL || Eng->Conn[0] == NULL) {
+        Srb->DataTransferLength = 0;
         // Bringing the adapter up failed, or the connection is gone.  Say "not
         // ready, initialisation required" (0x02/0x04/0x02): the host retries
         // instead of deciding the disk is broken or zero-sized.
@@ -1841,6 +1854,32 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
             NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_ERROR);
             return;
         }
+#ifdef NVMEOFND_RDMA_SIM
+        // The test controller has an enabled volatile cache. Advertise its
+        // read-only caching page so the disk class driver can issue barriers.
+        UCHAR page = cdb[2] & 0x3f;
+        if ((page == 0x08 || page == 0x3f) && cdb[3] == 0) {
+            UCHAR response[8 + 20] = {0};
+            UCHAR control = cdb[2] >> 6;
+            if (control == 3) {
+                NvmeofndSetSense(DeviceExtension, Srb, NVMEOFND_SENSE_ILLEGAL_REQ, 0x39, 0);
+                NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_ERROR);
+                return;
+            }
+            response[ten ? 1 : 0] = (UCHAR)(hdr + 20 - (ten ? 2 : 1));
+            response[ten ? 3 : 2] = 0x10; // DPOFUA
+            response[hdr] = 0x08;
+            response[hdr + 1] = 18;
+            if (control != 1) response[hdr + 2] = 0x04; // WCE, fixed in this build
+            ULONG allocation = ten ? (((ULONG)cdb[7] << 8) | cdb[8]) : cdb[4];
+            ULONG give = min(min(Srb->DataTransferLength, allocation), hdr + 20);
+            RtlCopyMemory(out, response, give);
+            Srb->DataTransferLength = give;
+            Srb->ScsiStatus = NVMEOFND_STAT_GOOD;
+            NvmeofndComplete(DeviceExtension, Srb, SRB_STATUS_SUCCESS);
+            return;
+        }
+#endif
         RtlZeroMemory(out, hdr);
         if (ten) {
             out[1] = (UCHAR)(hdr - 2);          // mode data length = everything after this field
@@ -1919,6 +1958,7 @@ static VOID NvmeofndProcessOne(PNVMEOFND_ENGINE Eng, PVOID DeviceExtension, PSCS
         st = NvmeofndTransportRw(Eng, Conn, isRead, lba, (PUCHAR)buffer, bytes, flags,
                                   &nvmeStatus, &done);
         if (!NT_SUCCESS(st)) {
+            Srb->DataTransferLength = done; // Only chunks with a successful completion.
             ext->TransportErrors++;
             NvmeofndLogF("!! %s lba=%u blocks=%u bytes=%u: transport 0x%08X nvme_status=0x%02X"
                          " (done %u bytes)",
@@ -2137,6 +2177,7 @@ static BOOLEAN NvmeofndStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     BOOLEAN pushed = FALSE;
 
     if (eng == NULL) {
+        Srb->DataTransferLength = 0;
         // Bring-up failed, so there is no engine and no worker.  Fail with sense
         // here rather than queueing a request nobody would ever complete.
         ext->TotalSrbs++;
