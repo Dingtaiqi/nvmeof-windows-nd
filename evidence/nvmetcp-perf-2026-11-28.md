@@ -237,6 +237,26 @@ Two further controlled tests dropped the I/O socket's return traffic and then al
 
 A Windows SCSI pass-through test sent WRITE(10) with FUA, SYNCHRONIZE CACHE(10), and READ(10) on the last 4 KiB of the raw scratch disk. All commands succeeded, and readback matched all 4,096 bytes. A capture on the Windows VirtIO tap recorded one 4 KiB inline NVMe Write with FUA set and one NVMe Flush addressed to NSID 1. The RAM-backed fixture checks command forwarding and readback. [Microsoft SCSI pass-through documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddscsi/ni-ntddscsi-ioctl_scsi_pass_through_direct)
 
+## Windows kernel follow-up
+
+The miniport can now fill its full 32-command window with small mixed requests when the target accepts a 4 KiB inline write. The previous 32 KiB aggregate limit capped this workload at eight commands. The mixed batch still requires simple queue tags and disjoint ranges between reads and writes. Targets with a smaller inline allowance retain the smaller window in the miniport. For mixed inline batches of more than eight commands, the transport receives available completion and data PDUs into a 16 KiB span. It validates each header and transfer range before copying the data. [Microsoft WskReceive documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wsk/nc-wsk-pfn_wsk_receive)
+
+On the same two-vCPU VirtIO guests and RAM-backed Linux target, fio 3.41 ran a single direct 4 KiB random workload with 70% reads, a 2-second ramp and 20 measured seconds per case. Each result is the median of two runs. The driver also measured a peak of 32 mixed commands.
+
+| Depth | Previous aggregate MiB/s | Updated aggregate MiB/s | Previous read/write p99 ms | Updated read/write p99 ms |
+|---|---:|---:|---:|---:|
+| 1 | 35.65 | 36.00 | 0.184 / 0.169 | 0.178 / 0.166 |
+| 8 | 144.61 | 146.44 | 0.387 / 0.387 | 0.381 / 0.383 |
+| 32 | 122.96 | 198.50 | 1.647 / 1.638 | 1.051 / 1.055 |
+
+Two native Linux runs used the same workload, durations and one NVMe I/O queue. At QD32 Linux measured 410.15 MiB/s aggregate with 0.510/0.512 ms read/write p99. The updated Windows build reached 48.4% of the native throughput and increased its own throughput by 61.4%.
+
+Expanding the command window alone gave 193.08 MiB/s at QD32. Receiving ahead for every mixed batch gave 203.42 MiB/s at QD32 and 31.85/137.10 MiB/s at QD1/QD8. The selected condition keeps the direct receive path for short batches. A separate pair of 30-second 4 KiB sequential-read repetitions at QD8 measured 164.38 MiB/s and 0.352 ms p99 in the median. The previous two 30-second runs measured 164.01 MiB/s and 0.340 ms p99.
+
+The selected test-signed SYS from `66c8a71356c7708e18fa461e6bdcb650a498bba7` passed all 18 sequential cases at 4 KiB, 64 KiB and 1 MiB. Windows verified 32 MiB after the sequential matrix and verified two separate 16 MiB regions during concurrent reads and writes. Native Linux independently checked the resulting 32 MiB after each of those Windows checks. Resetting both TCP connections failed the interrupted application read and rebuilt the controller. A fresh read verified all 32 MiB. FUA write, cache flush and 4 KiB byte-for-byte readback also passed. The SYS SHA-256 is `ef0a0ab535760ea413f06bfb5ff04bd2c02ce12940315dc3cdc373278e6cbf68`.
+
+The local WDK build passed the TCP self-tests as both C and C++, with 63 checks in each run. The six local offline suites passed. GitHub Actions passed both jobs, and the hosted unsigned SYS has the same PE `.text` bytes as the SYS used in the VM. [Windows x64 build and protocol checks](https://github.com/Dingtaiqi/nvmeof-windows-nd/actions/runs/46093976807)
+
 ## Repeat the comparison
 
 1. On a dedicated Linux target, run `sudo bash linux/nvmet_tcp_lab.sh start <lab-ip>`. This creates the writable scratch namespace on tmpfs. Test only on an isolated network.
