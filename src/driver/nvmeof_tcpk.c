@@ -1350,11 +1350,29 @@ static ULONG NvtcpkStdBuildCapsule(PNVMEOF_TCPK_CONN c, PUCHAR pdu, const UCHAR*
     return pdo + bytes;
 }
 
+/* Extend the unread span to cover one validated header or data segment. */
+static NTSTATUS NvtcpkStdFill(PNVMEOF_TCPK_CONN c, PULONG head, PULONG end, ULONG want)
+{
+    const ULONG available = *end - *head;
+    NTSTATUS st;
+
+    if (available >= want) return STATUS_SUCCESS;
+    if (*head > NVMEOF_TCPK_RSP_BYTES - want) {
+        PUCHAR buffer = c->rspBuf;
+        RtlMoveMemory(buffer, buffer + *head, available);
+        *head = 0;
+        *end = available;
+    }
+    st = NvtcpkRecv(c, *end, want - available);
+    if (NT_SUCCESS(st)) *end = *head + want;
+    return st;
+}
+
 /* CapsuleResp, R2T and C2HData share a 24-byte header size. Each command
  * keeps its own transfer offsets because a target may interleave its PDUs.
  */
 static NTSTATUS NvtcpkStdComplete(PNVMEOF_TCPK_CONN c, NVTCPK_STD_TRANSFER* transfers,
-                                  ULONG count, BOOLEAN collectGrants)
+                                  ULONG count, BOOLEAN collectGrants, BOOLEAN prefetchMixed)
 {
     const UCHAR* buffer = c->rspBuf;
     const USHORT firstCid = transfers[0].command->cid;
@@ -1379,16 +1397,14 @@ static NTSTATUS NvtcpkStdComplete(PNVMEOF_TCPK_CONN c, NVTCPK_STD_TRANSFER* tran
         }
         if (end == head) {
             head = end = 0;
-            if (collectGrants) {
-                st = NvtcpkRecvSome(c, 0, pending * headerBytes, 0, &end);
+            if (collectGrants || prefetchMixed) {
+                ULONG readSize = collectGrants ? pending * headerBytes : 16u * 1024u;
+                st = NvtcpkRecvSome(c, 0, readSize, 0, &end);
                 if (!NT_SUCCESS(st)) return st;
             }
         }
-        if (end - head < headerBytes) {
-            st = NvtcpkRecv(c, end, headerBytes - (end - head));
-            if (!NT_SUCCESS(st)) return st;
-            end = head + headerBytes;
-        }
+        st = NvtcpkStdFill(c, &head, &end, headerBytes);
+        if (!NT_SUCCESS(st)) return st;
         rsp = buffer + head;
         head += headerBytes;
         nvmeofTcpReadHdr(rsp, &hdr);
@@ -1444,9 +1460,10 @@ static NTSTATUS NvtcpkStdComplete(PNVMEOF_TCPK_CONN c, NVTCPK_STD_TRANSFER* tran
             return STATUS_INVALID_NETWORK_RESPONSE;
         }
 
-        st = NvtcpkRecv(c, hdr.pdo, length);
+        st = NvtcpkStdFill(c, &head, &end, length);
         if (!NT_SUCCESS(st)) return st;
-        RtlCopyMemory((PUCHAR)cmd->outData + offset, rsp + hdr.pdo, length);
+        RtlCopyMemory((PUCHAR)cmd->outData + offset, buffer + head, length);
+        head += length;
         cmd->dataLen += length;
         if ((hdr.flags & NVMEOF_TCP_DATA_SUCCESS) != 0) {
             cmd->status = 0;
@@ -1471,7 +1488,7 @@ static NTSTATUS NvtcpkStdExchange(PNVMEOF_TCPK_CONN c, const UCHAR* sqe,
     cmd.outData = outData;
     cmd.outBytes = outBytes;
     st = NvtcpkSend(c, NvtcpkStdBuildCapsule(c, c->pduBuf, sqe, inData, capsuleBytes));
-    if (NT_SUCCESS(st)) st = NvtcpkStdComplete(c, &transfer, 1, FALSE);
+    if (NT_SUCCESS(st)) st = NvtcpkStdComplete(c, &transfer, 1, FALSE, FALSE);
     *nvmeStatus = transfer.nvmeStatus;
     *result = transfer.result;
     return st;
@@ -1541,7 +1558,7 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
     if (!NT_SUCCESS(st)) goto fail;
     /* Read ahead for pure write batches awaiting R2T. These receive only
      * 24-byte grant or completion headers, with no C2H payload in the stream. */
-    st = NvtcpkStdComplete(c, transfers, count, count > 1 && !mixed && expectGrant);
+    st = NvtcpkStdComplete(c, transfers, count, count > 1 && !mixed && expectGrant, mixed && !expectGrant);
     if (NT_SUCCESS(st)) return st;
 
 fail:
