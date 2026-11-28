@@ -66,3 +66,7 @@ python tests/ndk/test_windows_peer.py src/f5_interop_rust_file.exe
 ```
 
 The 2 MiB and 64 MiB software regressions passed against both Rust-backed targets. Additional testing verified read/write above 2 TiB, FUA readback from the backing file, adjacent sectors, disk identity across restart and rejection of stale queue connections in the standalone Rust target. The optional F5 build linked NetworkDirect 2.0.1. The available Windows host reached the adapter-open call with no usable adapter at its loopback address. Physical RDMA data transfer with the Rust backend is pending. 两种 Rust 后端都通过了软件回环和大容量测试。真实网卡上的传输和性能仍待实测。
+
+Hardware acceptance for the Rust backend starts with a disposable namespace on the ConnectX-3 Pro cable loop. Verify NTFS read/write, FUA/Flush, unchanged disk identity after a target restart, and compare throughput and p99 latency with the C++ backend on the same topology. After that, the next C++ components to port are the NetworkDirect target queue adapter, the user-mode initiator and the iSCSI bridge. Use the current C++ executables and regression suites as references for each port.
+
+下一轮在 ConnectX-3 Pro 线缆回环上用临时镜像验证 NTFS 读写、FUA、Flush 和目标进程重启后的磁盘标识，并在同样的配置下对比 C++ 后端的吞吐和 p99 延迟。后续依次迁移目标端的 NetworkDirect 队列适配、用户态发起端和 iSCSI 桥，每一步用现有 C++ 版本做回归对照。
