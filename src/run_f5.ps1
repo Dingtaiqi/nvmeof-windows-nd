@@ -30,7 +30,9 @@ param(
     # format the peer-side scripts use.
     [string]$AuthKey = "",
     [string]$AuthKeyFile = "",
-    [string]$AuthCtrlKey = ""
+    [string]$AuthCtrlKey = "",
+    # Extracted Microsoft NetworkDirect NuGet package (include/ and lib/x64/).
+    [string]$NetworkDirectSdk
 )
 # F5 - interop harness.
 #
@@ -43,10 +45,26 @@ $ErrorActionPreference = "Continue"
 $src = $PSScriptRoot            # 脚本自己所在目录：clone 到哪都能跑
 $exe = "$src\f5_interop.exe"
 
-$vs    = if ($env:ND_VS_DIR) { $env:ND_VS_DIR } else { "F:\Microsoft Visual Studio\18\Community" }
+$vs = $env:ND_VS_DIR
+if (-not $vs) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+        $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    }
+    if (-not $vs) { $vs = 'F:\Microsoft Visual Studio\18\Community' }
+}
 $vsdev = "$vs\Common7\Tools\VsDevCmd.bat"
-$ndInc = if ($env:ND_NDUTIL_INC) { $env:ND_NDUTIL_INC } else { "D:\rdma\NetworkDirect\src\ndutil" }
-$ndLib = if ($env:ND_NDUTIL_LIB) { $env:ND_NDUTIL_LIB } else { "D:\rdma\NetworkDirect\src\x64\Release" }
+if ($NetworkDirectSdk) {
+    $sdk = (Resolve-Path -LiteralPath $NetworkDirectSdk -ErrorAction Stop).ProviderPath
+    $ndInc = Join-Path $sdk 'include'
+    $ndLib = Join-Path $sdk 'lib\x64'
+    foreach ($path in @("$ndInc\ndspi.h", "$ndInc\ndsupport.h", "$ndLib\ndutil.lib")) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "NetworkDirect SDK file missing: $path" }
+    }
+} else {
+    $ndInc = if ($env:ND_NDUTIL_INC) { $env:ND_NDUTIL_INC } else { "D:\rdma\NetworkDirect\src\ndutil" }
+    $ndLib = if ($env:ND_NDUTIL_LIB) { $env:ND_NDUTIL_LIB } else { "D:\rdma\NetworkDirect\src\x64\Release" }
+}
 $mxlInc = if ($env:ND_MLNX_INC) { $env:ND_MLNX_INC } else { "C:\Program Files\Mellanox\MLNX_VPI\IB\SDK\inc\ndv2" }
 $inc = "/I`"$src`" /I`"$ndInc`""
 if (Test-Path $mxlInc) { $inc += " /I`"$mxlInc`"" }

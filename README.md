@@ -229,12 +229,14 @@ random file keeps its checksum across a remount.
 ## Build prerequisites
 
 1. **Visual Studio** with the C++ desktop workload (its `VsDevCmd.bat` provides `cl.exe`).
-2. **NetworkDirect / NDSPI headers and library**: `ndspi.h`, `ndutil.h`/`ndutil.lib`.
-   **These are not in this repository** — they are not this project's code. They come from
-   the NetworkDirect parts of the WDK/Windows SDK or from a NIC vendor's ND provider package.
-   The measured environment is an HP/Mellanox ConnectX-3 Pro with the WinOF ND provider.
-   Vendors' NDv2 headers (e.g. `…\MLNX_VPI\IB\SDK\inc\ndv2`) are added to the include path if
-   present.
+2. Microsoft's NetworkDirect package supplies `ndspi.h`, `ndsupport.h` and the x64
+   `ndutil.lib`. Extract the package and pass its root to the F5 build from the repository
+   root. The script locates Visual Studio using `vswhere`. Running RDMA I/O also requires a
+   provider with a usable local address. [NetworkDirect 2.0.1 on NuGet](https://www.nuget.org/packages/NetworkDirect/2.0.1)
+
+   ```powershell
+   .\src\run_f5.ps1 -BuildOnly -NetworkDirectSdk 'C:\sdk\NetworkDirect'
+   ```
 3. Paths are overridden by **environment variables**; the defaults are the measured local
    paths, so **no script editing is needed**:
 

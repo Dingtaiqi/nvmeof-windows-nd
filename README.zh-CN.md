@@ -63,10 +63,14 @@
 ## 前置条件（要自己编译的话）
 
 1. **Visual Studio**（含 C++ 桌面工作负载，用它的 `VsDevCmd.bat` 提供 `cl.exe`）。
-2. **NetworkDirect / NDSPI 的头文件与库**：`ndspi.h`、`ndutil.h`/`ndutil.lib`。**本仓库不含这些**
-   （它们不是本工程的代码，来自 WDK/Windows SDK 的 NetworkDirect 部分，或网卡厂商的
-   ND 提供者安装包；实测环境是 HP/Mellanox ConnectX-3 Pro + WinOF 的 ND 提供者）。
-   编译时还需要厂商的 NDv2 头（Mellanox 的 `…\MLNX_VPI\IB\SDK\inc\ndv2`），有则加入包含路径。
+2. 微软的 NetworkDirect 包提供 `ndspi.h`、`ndsupport.h` 和 x64 的 `ndutil.lib`。
+   解压后，在仓库根目录执行下面的命令，传入实际解压目录。F5 编译脚本会通过
+   `vswhere` 查找 Visual Studio。运行 RDMA 读写还需要提供程序报告可用的本机地址。
+   [微软 NetworkDirect 2.0.1 下载页](https://www.nuget.org/packages/NetworkDirect/2.0.1)
+
+   ```powershell
+   .\src\run_f5.ps1 -BuildOnly -NetworkDirectSdk 'C:\sdk\NetworkDirect'
+   ```
 3. 三个路径通过**环境变量**覆盖，不设就用本机实测的默认值，**不需要改脚本**：
 
    | 环境变量 | 含义 | 不设时的默认值 |
