@@ -1403,8 +1403,15 @@ static NTSTATUS NvtcpkStdComplete(PNVMEOF_TCPK_CONN c, NVTCPK_STD_TRANSFER* tran
                 if (!NT_SUCCESS(st)) return st;
             }
         }
-        st = NvtcpkStdFill(c, &head, &end, headerBytes);
-        if (!NT_SUCCESS(st)) return st;
+        if (end - head < headerBytes) {
+            if (prefetchMixed) {
+                st = NvtcpkStdFill(c, &head, &end, headerBytes);
+            } else {
+                st = NvtcpkRecv(c, end, headerBytes - (end - head));
+                end = head + headerBytes;
+            }
+            if (!NT_SUCCESS(st)) return st;
+        }
         rsp = buffer + head;
         head += headerBytes;
         nvmeofTcpReadHdr(rsp, &hdr);
@@ -1460,10 +1467,16 @@ static NTSTATUS NvtcpkStdComplete(PNVMEOF_TCPK_CONN c, NVTCPK_STD_TRANSFER* tran
             return STATUS_INVALID_NETWORK_RESPONSE;
         }
 
-        st = NvtcpkStdFill(c, &head, &end, length);
-        if (!NT_SUCCESS(st)) return st;
-        RtlCopyMemory((PUCHAR)cmd->outData + offset, buffer + head, length);
-        head += length;
+        if (prefetchMixed) {
+            st = NvtcpkStdFill(c, &head, &end, length);
+            if (!NT_SUCCESS(st)) return st;
+            RtlCopyMemory((PUCHAR)cmd->outData + offset, buffer + head, length);
+            head += length;
+        } else {
+            st = NvtcpkRecv(c, hdr.pdo, length);
+            if (!NT_SUCCESS(st)) return st;
+            RtlCopyMemory((PUCHAR)cmd->outData + offset, rsp + hdr.pdo, length);
+        }
         cmd->dataLen += length;
         if ((hdr.flags & NVMEOF_TCP_DATA_SUCCESS) != 0) {
             cmd->status = 0;
@@ -1558,7 +1571,9 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
     if (!NT_SUCCESS(st)) goto fail;
     /* Read ahead for pure write batches awaiting R2T. These receive only
      * 24-byte grant or completion headers, with no C2H payload in the stream. */
-    st = NvtcpkStdComplete(c, transfers, count, count > 1 && !mixed && expectGrant, mixed && !expectGrant);
+    /* Short mixed batches keep the direct receive path. */
+    st = NvtcpkStdComplete(c, transfers, count, count > 1 && !mixed && expectGrant,
+                          mixed && !expectGrant && count > 8);
     if (NT_SUCCESS(st)) return st;
 
 fail:
