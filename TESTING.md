@@ -1,0 +1,51 @@
+# NVMe-oF for Windows — test results / 实测记录
+
+[Project overview](README.md) · [中文项目介绍](README.zh-CN.md) · [中文实测记录](#中文实测记录)
+
+## What has been verified
+
+| Connection under test | Observation | Report |
+| --- | --- | --- |
+| Native Windows NVMe/TCP → Linux `nvmet-tcp` | Windows Server 2025 mapped a 2 TiB + 32 MiB namespace. A reboot restored the drive letter. After Windows took the disk offline, Linux independently verified the NTFS file on a partition above 2 TiB. | [Large namespaces and PnP](evidence/windows-kernel-parity-2026-11-29.md) |
+| Native Windows NVMe/RDMA → Windows F5, physical two-port loop | Driver 0.1.0.3 mapped an 80 MiB file over the two cabled ports of one ConnectX-3 Pro in one workstation. A 128 KiB FUA write was visible to the target before Flush. Windows mounted GPT/NTFS. With the disk offline, F5 was restarted. The driver reconnected automatically, the disk came back online and the NTFS file matched an independent read of the backing image. | [Hardware results and hashes](evidence/native-rdma-connectx3-2026-11-29.md) |
+| Windows StorPort → Windows F5 on a second machine, software transport | The guest mounted NTFS above 2 TiB, rejected a different same-size image on reconnect, and recovered the original drive letter and file hash when the correct image returned. The two machines exchanged data through the project's software test transport. | [Two-host test](evidence/windows-to-windows-rdma-2026-11-29.md) |
+| Shared RDMA host code → Linux `nvmet-rdma`, Soft-RoCE | The Linux verbs harness exercised the protocol code used by the Windows driver. Identify, a keyed 64 KiB FUA write, Flush, readback and Keep Alive passed. | [Harness and Linux transcript](evidence/native-rdma-storport-2026-11-29.md) |
+| Windows user-mode F5 ↔ Linux RDMA | F5 connected to a Linux target. A Linux initiator also connected to the Windows F5 target. With the F5 iSCSI bridge, Windows mounted a Linux 1 TB SSD read-only as `E:`. | [Interoperability guide](INTEROP_F5.en.md) · [1 TB disk evidence](EVIDENCE-1TB.md) |
+| Legacy Windows TCP loopback upgrade | After upgrading to 1.0.3.1, two root adapter instances exposed one NTFS volume. The original `Z:` drive and file hash returned after the disk was taken offline, the local target stopped, and the workstation restarted. A separate VM shutdown with the volume and local target online did not complete within the observation window. | [Workstation and VM upgrade records](evidence/windows-tcp-upgrade-2026-11-29.md) |
+
+The physical loop negotiated 40 Gb/s. Native Windows RDMA disk mapping to a separate physical Linux host, throughput and latency relative to Linux, and recovery after cable loss remain unverified. The native RDMA driver issues one command at a time on one I/O queue. [Implementation limits](evidence/native-rdma-storport-2026-11-29.md#implementation-and-limits)
+
+## 中文实测记录
+
+| 测试路径 | 结果与原始记录 |
+| --- | --- |
+| Windows 原生 NVMe/TCP → Linux | Windows Server 2025 映射了 2 TiB + 32 MiB 的命名空间，重启后恢复盘符。Windows 将磁盘脱机后，Linux 独立校验了起始位置超过 2 TiB 的 NTFS 分区中的文件。[大容量与即插即用测试](evidence/windows-kernel-parity-2026-11-29.md) |
+| Windows 原生 NVMe/RDMA → Windows F5，物理回环 | 同一台工作站上的 ConnectX-3 Pro 双端口线缆直连。0.1.0.3 驱动映射了 80 MiB 文件盘，完成 128 KiB FUA 写入、Flush 和 NTFS 挂载。磁盘脱机后重启 F5，驱动自动重连，磁盘重新联机，卷内文件与直接从后端镜像提取的文件哈希一致。[真机测试](evidence/native-rdma-connectx3-2026-11-29.md) |
+| Windows → 另一台 Windows，软件测试传输 | 客机挂载了位于 2 TiB 以上的 NTFS 分区。断线后换上相同容量的另一份镜像，驱动拒绝连接。换回原镜像，盘符和文件校验值均恢复。[双机测试](evidence/windows-to-windows-rdma-2026-11-29.md) |
+| 共用的 RDMA 主机协议代码 → Linux Soft-RoCE | Linux 测试程序通过 verbs 驱动共用的协议代码，完成 Identify、64 KiB FUA 写入、Flush、读回及 Keep Alive。[Linux 测试记录](evidence/native-rdma-storport-2026-11-29.md) |
+| Windows 用户态 F5 ↔ Linux RDMA | Windows 和 Linux 分别充当发起端，两种方向都完成互操作。1 TB SSD 实验使用 F5 iSCSI 桥，在 Windows 上以只读方式挂载为 `E:`。[互操作指南](INTEROP_F5.md) · [1 TB 实盘记录](EVIDENCE-1TB.md) |
+| 旧版 Windows NVMe/TCP 回环盘升级 | 升级到 1.0.3.1 后，两个根设备实例只暴露一个 NTFS 卷。实机将盘脱机、停止本地目标后正常重启，原 `Z:` 盘和文件校验值均恢复。另一次虚拟机测试在卷和目标在线时关机，未在观察时间内完成。[升级记录](evidence/windows-tcp-upgrade-2026-11-29.md) |
+
+上述物理回环的 40 Gb/s 是网口协商速率。Windows 原生 RDMA 驱动跨物理主机映射 Linux 磁盘、与 Linux 的吞吐和延迟对比、拔线后的恢复仍待实测。当前原生 RDMA 驱动在一条 I/O 队列上逐条执行命令。[实现范围](evidence/native-rdma-storport-2026-11-29.md#implementation-and-limits)
+
+## TCP benchmarks / TCP 性能
+
+Both initiators connected to the same Linux target over VirtIO using one NVMe/TCP I/O connection. The figures below are medians from two fio runs at queue depth 32. Windows driver revision `0e79798`. 两端使用同一 Linux 目标。表中为队列深度 32 时两轮顺序 I/O 测试的中位数，单位均为 MiB/s。[Workload, latency and full results / 测试配置、延迟与完整结果](evidence/nvmetcp-perf-2026-11-28.md#combined-build)
+
+| I/O size | Windows read / 读 | Linux read / 读 | Windows write / 写 | Linux write / 写 |
+| --- | ---: | ---: | ---: | ---: |
+| 4 KiB | 270.31 | 479.80 | 227.09 | 505.98 |
+| 1 MiB | 1,910.21 | 2,366.70 | 1,414.59 | 1,591.01 |
+
+## Reproduce the software checks / 复现软件测试
+
+From the repository root, build F5 with the NetworkDirect SDK as described in the README. The last command uses Python 3 and creates temporary backing files. 在仓库根目录按首页说明编译 F5 后运行以下命令，最后一项使用 Python 3 创建临时磁盘镜像。[Build instructions](README.md#build-the-windows-drivers) · [编译说明](README.zh-CN.md#编译-windows-驱动)
+
+```powershell
+.\src\run_wire.ps1 -Suite tcp
+.\src\run_wire.ps1 -Suite ndk
+.\src\f5_interop.exe -simconnect
+python tests/ndk/test_windows_peer.py src/f5_interop.exe
+```
+
+The StorPort RAM fixture exercises NTFS and completion-error recovery in a test-signing VM. The manual CI workflow runs the software suites and can build both unsigned miniports with `build_nvmetcp` enabled. 内存盘测试可在启用测试签名的虚拟机中验证 NTFS 和异常完成后的恢复。手动 CI 可运行软件测试，并同时编译两个未签名内核驱动。[VM procedure / 虚拟机测试](evidence/rdma-storport-sim.md) · [GitHub Actions workflow](.github/workflows/ci.yml)
