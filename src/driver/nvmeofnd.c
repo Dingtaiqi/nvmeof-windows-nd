@@ -1178,6 +1178,8 @@ static VOID NvmeofndWorker(PVOID Context)
             BOOLEAN standard = eng->Standard;
             BOOLEAN mixed = FALSE;
             BOOLEAN readWindow = TRUE;
+            const ULONG mixedLimit = eng->InlineWriteBytes >= NVMEOFND_CHUNK_MIN ?
+                NVMEOF_TCPK_MIXED_INLINE_BYTES : NVMEOF_TCPK_MIXED_BYTES;
             NVMEOFND_SLOT deferred = {0};
             NTSTATUS st;
 
@@ -1208,7 +1210,7 @@ static VOID NvmeofndWorker(PVOID Context)
                 // Small simple-tagged requests can share a window across directions.
                 // Keep opposite directions on non-overlapping ranges in that window.
                 if (!prepared || batchBytes + bytes > batchLimit ||
-                    (mixedBatch && (!standard || batchBytes + bytes > NVMEOF_TCPK_MIXED_BYTES ||
+                    (mixedBatch && (!standard || batchBytes + bytes > mixedLimit ||
                         !NvmeofndCanMix(sl.Srb, srbs, cmds, lens, n, bytes)))) {
                     if (n != 0 && standard) {
                         // Complete the collected requests before a flush or

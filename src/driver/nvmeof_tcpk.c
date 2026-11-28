@@ -1510,7 +1510,11 @@ static NTSTATUS NvtcpkStdBatch(PNVMEOF_TCPK_CONN c, NVTCPK_CMD* cmds, ULONG coun
         totalBytes += cmd->inBytes + cmd->outBytes;
         if (cmd->opcode != cmds[0].opcode) mixed = TRUE;
     }
-    if (mixed && totalBytes > NVMEOF_TCPK_MIXED_BYTES) return STATUS_INVALID_PARAMETER;
+    /* Inline writes need no round trip for an R2T grant. The full small-I/O
+     * window lets the receiver drain their completions interleaved with reads. */
+    if (mixed && totalBytes > (expectGrant ? NVMEOF_TCPK_MIXED_BYTES : NVMEOF_TCPK_MIXED_INLINE_BYTES)) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     for (ULONG i = 0; i < count; i++) {
         NVTCPK_CMD* cmd = &cmds[i];

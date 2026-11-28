@@ -113,6 +113,7 @@ NTSTATUS NvtcpIdentify(_In_ PVOID conn, _In_ UINT8 cns, _In_ UINT32 nsid,
 #define NVMEOF_TCPK_LEGACY_BATCH_MAX 8u
 #define NVMEOF_TCPK_BATCH_MAX       32u
 #define NVMEOF_TCPK_MIXED_BYTES     32768u
+#define NVMEOF_TCPK_MIXED_INLINE_BYTES (NVMEOF_TCPK_BATCH_MAX * 4096u)
 
 typedef struct _NVTCPK_CMD {
     UINT8   opcode;
