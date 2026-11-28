@@ -10,6 +10,7 @@
 #[cfg(not(windows))]
 compile_error!("f5-target is Windows-only: namespace identity uses Windows file IDs and CNG");
 
+pub mod file_backend;
 pub mod namespace;
 pub mod protocol;
 pub mod transport;

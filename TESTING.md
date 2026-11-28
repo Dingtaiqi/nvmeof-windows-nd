@@ -49,3 +49,20 @@ python tests/ndk/test_windows_peer.py src/f5_interop.exe
 ```
 
 The StorPort RAM fixture exercises NTFS and completion-error recovery in a test-signing VM. The manual CI workflow runs the software suites and can build both unsigned miniports with `build_nvmetcp` enabled. 内存盘测试可在启用测试签名的虚拟机中验证 NTFS 和异常完成后的恢复。手动 CI 可运行软件测试，并同时编译两个未签名内核驱动。[VM procedure / 虚拟机测试](evidence/rdma-storport-sim.md) · [GitHub Actions workflow](.github/workflows/ci.yml)
+
+## Rust file target / Rust 文件目标端
+
+The Windows-only Rust fixture uses one admin queue and one I/O queue over an IPv4 loopback stream. It opens the same file images as F5 and preserves the namespace UUID for an existing valid image. The optional F5 build uses the Rust image backend for its file operations and retains the NetworkDirect queue and command implementation in C++. Rust 模拟目标端只能从本机 IPv4 回环访问。可选的 F5 构建用 Rust 读写镜像，NetworkDirect 队列和命令处理仍由 C++ 负责。
+
+Run from the repository root on x64 Windows with Rust MSVC and the F5 build prerequisites. The two Python tests use temporary images. 以下命令在 x64 Windows 仓库根目录运行，两个 Python 测试只使用临时镜像。[F5 build prerequisites](README.md#build-the-windows-drivers)
+
+```powershell
+cargo build --release --locked --manifest-path rust/f5-target/Cargo.toml
+python tests/ndk/test_windows_peer.py rust/f5-target/target/release/f5-target.exe
+.\src\run_f5.ps1 -BuildOnly -NetworkDirectSdk 'C:\sdk\NetworkDirect'
+python tests/ndk/test_rust_peer.py rust/f5-target/target/release/f5-target.exe --compare src/f5_interop.exe
+.\src\run_f5.ps1 -BuildOnly -RustFileBackend -NetworkDirectSdk 'C:\sdk\NetworkDirect'
+python tests/ndk/test_windows_peer.py src/f5_interop_rust_file.exe
+```
+
+The 2 MiB and 64 MiB software regressions passed against both Rust-backed targets. Additional testing verified read/write above 2 TiB, FUA readback from the backing file, adjacent sectors, disk identity across restart and rejection of stale queue connections in the standalone Rust target. The optional F5 build linked NetworkDirect 2.0.1. The available Windows host reached the adapter-open call with no usable adapter at its loopback address. Physical RDMA data transfer with the Rust backend is pending. 两种 Rust 后端都通过了软件回环和大容量测试。真实网卡上的传输和性能仍待实测。

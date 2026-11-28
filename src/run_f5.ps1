@@ -18,6 +18,10 @@ param(
     # lives here and nowhere else: a second copy in another script is a second thing
     # to keep in step, and the one that drifts is the one that is not being run.
     [switch]$BuildOnly,
+    # Opt-in namespace file backend: build (only) f5_interop_rust_file.exe with
+    # F5_RUST_FILE_BACKEND and the Rust staticlib.  This never runs the suite and
+    # never changes the default f5_interop.exe recipe.
+    [switch]$RustFileBackend,
     # DH-HMAC-CHAP: make our TARGET require authentication from the host, using this
     # "DHHC-1:.." key.  Empty means the target accepts a host without auth, which is
     # what every non-auth test in this project expects.
@@ -43,7 +47,9 @@ param(
 # the Linux box against port 4420.
 $ErrorActionPreference = "Continue"
 $src = $PSScriptRoot            # 脚本自己所在目录：clone 到哪都能跑
-$exe = "$src\f5_interop.exe"
+$exeName = if ($RustFileBackend) { "f5_interop_rust_file.exe" } else { "f5_interop.exe" }
+$objName = if ($RustFileBackend) { "f5_interop_rust_file.obj" } else { "f5_interop.obj" }
+$exe = "$src\$exeName"
 
 $vs = $env:ND_VS_DIR
 if (-not $vs) {
@@ -68,11 +74,51 @@ if ($NetworkDirectSdk) {
 $mxlInc = if ($env:ND_MLNX_INC) { $env:ND_MLNX_INC } else { "C:\Program Files\Mellanox\MLNX_VPI\IB\SDK\inc\ndv2" }
 $inc = "/I`"$src`" /I`"$ndInc`""
 if (Test-Path $mxlInc) { $inc += " /I`"$mxlInc`"" }
+$crt = if ($RustFileBackend) { "/MT" } else { "" }
+$defines = if ($RustFileBackend) { "/DF5_RUST_FILE_BACKEND" } else { "" }
+$extraLink = ""
+if ($RustFileBackend) {
+    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+    if (-not $cargo) {
+        Write-Host "cargo was not found on PATH; install Rust or open a shell that has it"
+        exit 1
+    }
+    $rustCrate = Join-Path (Split-Path -Parent $src) "rust\f5-target"
+    $manifest = Join-Path $rustCrate "Cargo.toml"
+    $rustTarget = Join-Path $rustCrate "target"
+    # Explicit MSVC triple: the C++ side is x64 MSVC, so a GNU-hosted default
+    # toolchain must not decide which .lib format this build produces.
+    $rustTriple = "x86_64-pc-windows-msvc"
+    $rustLib = Join-Path $rustTarget "$rustTriple\release\f5_target.lib"
+    Write-Host "building the Rust namespace file backend (static CRT) ..."
+    $oldFlags = $env:RUSTFLAGS
+    $rustRc = 1
+    try {
+        # Both sides must use the static MSVC CRT: /MT below and +crt-static here.
+        # Build inside VsDevCmd too, so rustc finds the same link.exe as cl.
+        $env:RUSTFLAGS = (($oldFlags, "-C target-feature=+crt-static") -join " ").Trim()
+        $rustCmd = "call `"$vsdev`" -arch=x64 -no_logo >nul 2>&1 && " +
+                   "`"$($cargo.Source)`" build --manifest-path `"$manifest`" --lib --release --locked " +
+                   "--target $rustTriple --target-dir `"$rustTarget`""
+        & cmd.exe /c $rustCmd
+        $rustRc = $LASTEXITCODE
+    } finally {
+        if ($null -eq $oldFlags) { Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue }
+        else { $env:RUSTFLAGS = $oldFlags }
+    }
+    if ($rustRc -ne 0 -or -not (Test-Path -LiteralPath $rustLib)) {
+        Write-Host "RUST BUILD FAILED (rc=$rustRc) - expected $rustLib"
+        exit 1
+    }
+    # Rust std's native dependencies plus the CNG API the backend names itself.
+    # ndutil/ws2_32/advapi32 follow, because a static library is resolved left to right.
+    $extraLink = "`"$rustLib`" bcrypt.lib ntdll.lib userenv.lib synchronization.lib"
+}
 $cmd = "call `"$vsdev`" -arch=x64 -no_logo >nul 2>&1 && cd /d `"$src`" && " +
-       "cl /nologo /O2 /W4 /std:c++17 /EHsc $inc f5_interop.cpp " +
-       "/Fe:f5_interop.exe /Fo:f5_interop.obj " +
-       "/link /LIBPATH:`"$ndLib`" ndutil.lib ws2_32.lib advapi32.lib"
-Write-Host "building f5_interop.exe ..."
+       "cl /nologo /O2 /W4 /std:c++17 /EHsc $crt $defines $inc f5_interop.cpp " +
+       "/Fe:$exeName /Fo:$objName " +
+       "/link /LIBPATH:`"$ndLib`" $extraLink ndutil.lib ws2_32.lib advapi32.lib"
+Write-Host "building $exeName ..."
 Remove-Item $exe -ErrorAction SilentlyContinue
 $buildOut = & cmd.exe /c $cmd 2>&1
 $buildRc = $LASTEXITCODE
@@ -81,6 +127,7 @@ if ($buildRc -ne 0 -or -not (Test-Path $exe)) {
     Write-Host "BUILD FAILED (rc=$buildRc) - refusing to run a stale binary"
     exit 1
 }
+if ($RustFileBackend) { Write-Host "build only (Rust file backend): OK"; exit 0 }
 if ($BuildOnly) { Write-Host "build only: OK"; exit 0 }
 $srcFile = Join-Path $src "f5_interop.cpp"
 $hdr = Join-Path $src "nvmeof_wire.h"

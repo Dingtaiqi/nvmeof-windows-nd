@@ -92,7 +92,7 @@ static int servePeer(const char* portText, const char* file) {
             closesocket(s);
         }
     }
-    if (g_nsHandle != INVALID_HANDLE_VALUE) CloseHandle(g_nsHandle);
+    nsFileClose();
     if (server != INVALID_SOCKET) closesocket(server);
     WSACleanup();
     return 1; // accept loop stopped unexpectedly

@@ -314,7 +314,6 @@ static const char* g_iscsiBind = "127.0.0.1";
 // the SCSI unit serial so the disk can be traced back to the physical drive.
 static char g_foreignSerial[24] = "unknown";
 static char g_foreignModel[48] = "NVMe-oF namespace";
-static HANDLE      g_nsHandle = INVALID_HANDLE_VALUE;
 static uint64_t g_nsBlocks = kNsBlocks;
 static bool g_streamFile = false;
 static const size_t kFileSlotBytes = 128u * 1024;
@@ -323,6 +322,55 @@ static uint64_t    g_nsFlushes = 0;
 static uint8_t g_fileUuid[16];
 static bool g_hasFileUuid = false;
 
+#ifdef F5_RUST_FILE_BACKEND
+// Opt-in: the namespace file, its identity and every byte of I/O live behind
+// this ABI (rust/f5-target/src/file_backend.rs).  The handle is opaque; the path
+// is UTF-16 because the Rust side opens the image with the wide Win32 path.
+struct F5File;
+extern "C" {
+int  f5file_open(const wchar_t* path, size_t path_len, F5File** out_file,
+                 uint64_t* out_size, uint8_t* out_uuid);
+int  f5file_read(F5File* file, uint64_t offset, uint8_t* data, size_t len);
+int  f5file_write(F5File* file, uint64_t offset, const uint8_t* data, size_t len);
+int  f5file_zero(F5File* file, uint64_t offset, uint64_t len);
+int  f5file_flush(F5File* file);
+void f5file_close(F5File* file);
+}
+static F5File* g_rustFile = nullptr;
+#else
+static HANDLE      g_nsHandle = INVALID_HANDLE_VALUE;
+#endif
+
+// The one handle predicate the target and the fixture share, so the selected
+// backend is exercised through the same calls.
+static bool nsFileActive() {
+#ifdef F5_RUST_FILE_BACKEND
+    return g_rustFile != nullptr;
+#else
+    return g_nsHandle != INVALID_HANDLE_VALUE;
+#endif
+}
+
+static bool nsFileSync() {
+#ifdef F5_RUST_FILE_BACKEND
+    return nsFileActive() && f5file_flush(g_rustFile) == 0;
+#else
+    return nsFileActive() && FlushFileBuffers(g_nsHandle) != 0;
+#endif
+}
+
+static void nsFileClose() {
+#ifdef F5_RUST_FILE_BACKEND
+    if (g_rustFile) { f5file_close(g_rustFile); g_rustFile = nullptr; }
+#else
+    if (g_nsHandle != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_nsHandle);
+        g_nsHandle = INVALID_HANDLE_VALUE;
+    }
+#endif
+}
+
+#ifndef F5_RUST_FILE_BACKEND
 static bool nsFileIdentity(HANDLE file) {
     FILE_ID_INFO info{};
     FILE_BASIC_INFO basic{};
@@ -338,12 +386,60 @@ static bool nsFileIdentity(HANDLE file) {
     g_fileUuid[8] = (g_fileUuid[8] & 63) | 0x80;
     return true;
 }
+#endif  // !F5_RUST_FILE_BACKEND
+
+static bool nsFileIo(uint64_t offset, uint8_t* data, DWORD bytes, bool writing);
 
 // Open (or create) the backing file and fill the namespace region from it.
 //
 // Small images use the existing cache. Larger images use registered per-slot
 // transfer buffers and the file supplies the namespace geometry.
 static bool nsFileOpen(Device& dev, const char* path) {
+#ifdef F5_RUST_FILE_BACKEND
+    // argv is ANSI; the Rust backend takes a UTF-16 path so the image is opened
+    // with CreateFileW-equivalent semantics, never an ANSI short name.
+    std::wstring widePath;
+    {
+        int units = MultiByteToWideChar(CP_ACP, 0, path, -1, nullptr, 0);
+        if (units <= 1) {
+            printf("  nsfile: cannot convert '%s' to a wide path\n", path);
+            return false;
+        }
+        widePath.resize((size_t)units);
+        if (!MultiByteToWideChar(CP_ACP, 0, path, -1, &widePath[0], units)) {
+            printf("  nsfile: cannot convert '%s' to a wide path\n", path);
+            return false;
+        }
+        widePath.pop_back();   // the conversion included the terminating NUL
+    }
+
+    uint64_t size = 0;
+    int rc = f5file_open(widePath.c_str(), widePath.size(), &g_rustFile, &size, g_fileUuid);
+    if (rc != 0 || !g_rustFile) {
+        printf("  nsfile: cannot open '%s' (backend error %d)\n", path, rc);
+        return false;
+    }
+    g_hasFileUuid = true;
+    g_streamFile = size > kNsBytes;
+    g_nsBlocks = size / kBlockSize;
+    if (g_streamFile) {
+        printf("  nsfile: opened '%s', %llu sectors, %zu KiB transfer limit\n",
+               path, (unsigned long long)g_nsBlocks, kFileSlotBytes / 1024);
+        return true;
+    }
+    // The file is the medium, the region is the cache: read it in whole.
+    uint8_t* ns = dev.region(kNsOff);
+    memset(ns, 0, kNsBytes);
+    if (!nsFileIo(0, ns, (DWORD)size, false)) {
+        printf("  nsfile: cannot read '%s' into the cache\n", path);
+        nsFileClose();
+        return false;
+    }
+    printf("  nsfile: '%s' loaded, %llu blocks x %u B = %llu MiB (namespace nsze=%llu)\n",
+           path, (unsigned long long)g_nsBlocks, (unsigned)kBlockSize,
+           (unsigned long long)(size >> 20), (unsigned long long)g_nsBlocks);
+    return true;
+#else
     // Observers can verify persisted data. A second writer could invalidate the cache.
     g_nsHandle = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -413,10 +509,19 @@ static bool nsFileOpen(Device& dev, const char* path) {
            path, (unsigned)g_nsBlocks, (unsigned)kBlockSize,
            (unsigned)((blocks * kBlockSize) >> 20), (unsigned)g_nsBlocks);
     return true;
+#endif
 }
 
 // The target dispatch loop serializes access to the synchronous file handle.
 static bool nsFileIo(uint64_t offset, uint8_t* data, DWORD bytes, bool writing) {
+#ifdef F5_RUST_FILE_BACKEND
+    if (!g_rustFile) return false;
+    // Positional, directly into the caller's registered-region buffer: no
+    // staging copy in the hot I/O path.
+    int rc = writing ? f5file_write(g_rustFile, offset, data, (size_t)bytes)
+                     : f5file_read(g_rustFile, offset, data, (size_t)bytes);
+    return rc == 0;
+#else
     LARGE_INTEGER pos;
     pos.QuadPart = offset;
     DWORD done = 0;
@@ -424,6 +529,7 @@ static bool nsFileIo(uint64_t offset, uint8_t* data, DWORD bytes, bool writing) 
     BOOL ok = writing ? WriteFile(g_nsHandle, data, bytes, &done, nullptr)
                       : ReadFile(g_nsHandle, data, bytes, &done, nullptr);
     return ok && done == bytes;
+#endif
 }
 
 static uint8_t* nsIoBuffer(Device& dev, uint64_t lba, int qi, int slot) {
@@ -435,24 +541,28 @@ static bool nsZero(Device& dev, uint64_t lba, uint32_t blocks, bool fua) {
     if (!blocks) return true;
     uint64_t offset = lba * kBlockSize, len = (uint64_t)blocks * kBlockSize;
     if (g_streamFile) {
+#ifdef F5_RUST_FILE_BACKEND
+        if (!g_rustFile || f5file_zero(g_rustFile, offset, len) != 0) return false;
+#else
         FILE_ZERO_DATA_INFORMATION range{};
         range.FileOffset.QuadPart = offset;
         range.BeyondFinalZero.QuadPart = offset + len;
         DWORD returned;
         if (!DeviceIoControl(g_nsHandle, FSCTL_SET_ZERO_DATA, &range, sizeof(range), nullptr, 0, &returned, nullptr))
             return false;
+#endif
     } else {
         uint8_t* data = dev.region(kNsOff + (size_t)offset);
         memset(data, 0, (size_t)len);
-        if (fua && g_nsHandle != INVALID_HANDLE_VALUE && !nsFileIo(offset, data, (DWORD)len, true)) return false;
+        if (fua && nsFileActive() && !nsFileIo(offset, data, (DWORD)len, true)) return false;
     }
-    return !fua || g_nsHandle == INVALID_HANDLE_VALUE || FlushFileBuffers(g_nsHandle);
+    return !fua || !nsFileActive() || nsFileSync();
 }
 
 static bool nsFileFlush(Device& dev, bool report) {
-    if (g_nsHandle == INVALID_HANDLE_VALUE) return true;
+    if (!nsFileActive()) return true;
     if (!g_streamFile && !nsFileIo(0, dev.region(kNsOff), (DWORD)(g_nsBlocks * kBlockSize), true)) return false;
-    if (!FlushFileBuffers(g_nsHandle)) return false;
+    if (!nsFileSync()) return false;
     g_nsFlushes++;
     if (report) {
         printf("  nsfile: '%s' persisted (%llu blocks, %llu flush(es) this run)\n",
@@ -3602,7 +3712,7 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
         // mounts a filesystem on this namespace and depends on FLUSH meaning "it is
         // on the medium", so answering it without persisting would be a lie the host
         // cannot see until it reboots.
-        if (g_nsHandle != INVALID_HANDLE_VALUE) {
+        if (nsFileActive()) {
             if (!nsFileFlush(d, false)) sc = NVMEOF_SC_INTERNAL;
             else printf("  [io]    q%d FLUSH -> %llu blocks backed by %s\n", qi + 1,
                         (unsigned long long)g_nsBlocks, g_nsFile);
@@ -3843,11 +3953,11 @@ static bool targetIoComplete(Queue& q, Device& d, F5State& st, int qi, int slot,
         sc = NVMEOF_SC_DATA_XFER_ERROR;
     }
     const auto& io = st.io[qi][slot];
-    if (sc == NVMEOF_SC_SUCCESS && io.isWrite && g_nsHandle != INVALID_HANDLE_VALUE) {
+    if (sc == NVMEOF_SC_SUCCESS && io.isWrite && nsFileActive()) {
         bool fua = (nvmeof_rd32(d.region(capOff) + 48) & (1u << 30)) != 0;
         if ((g_streamFile || fua) && !nsFileIo(io.slba * kBlockSize, nsIoBuffer(d, io.slba, qi, slot), io.bytes, true))
             sc = NVMEOF_SC_INTERNAL;
-        else if (fua && !FlushFileBuffers(g_nsHandle)) sc = NVMEOF_SC_INTERNAL;
+        else if (fua && !nsFileSync()) sc = NVMEOF_SC_INTERNAL;
     }
     buildCompletion(d.region(respOff), io.cid, 0, 0, sct, sc);
     st.io[qi][slot].used = false;
@@ -4366,6 +4476,7 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
            tot.authSends, tot.authReceives, tot.authRefused, tot.authAborted,
            tot.authFatal);
     listener->Release();
+    nsFileClose();
     dev.close(nullptr, nullptr, 0);
     printf("\ntarget failures: %d\n", g_failures);
     return g_failures;

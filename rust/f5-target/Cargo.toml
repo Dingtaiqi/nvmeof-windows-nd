@@ -9,6 +9,9 @@ description = "Standard-library-only NVMe-oF target used by the F5 loopback fixt
 [lib]
 name = "f5_target"
 path = "src/lib.rs"
+# The opt-in C++ F5 target links this as a staticlib; `lib` keeps the existing
+# Rust binary and its tests building exactly as before.
+crate-type = ["staticlib", "lib"]
 
 [[bin]]
 name = "f5-target"
