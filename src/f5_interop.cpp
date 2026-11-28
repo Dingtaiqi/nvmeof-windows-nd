@@ -4164,7 +4164,8 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
         for (int qi = 0; qi < (int)kMaxIoQueues && !stop; qi++) {
             if (!ioConnected[qi] || ioDead[qi]) continue;
             ND2_RESULT r = {};
-            if (!io[qi].poll(&r)) continue;
+            // Time individual provider completions in diagnostic mode.
+            if (!io[qi].poll(&r, !g_nvmeTiming)) continue;
             uintptr_t ictx    = (uintptr_t)r.RequestContext;
             uintptr_t capBase = CTX_IO_CAP_BASE + (uintptr_t)qi * kCapSlots;
             uintptr_t datBase = CTX_DATA_BASE   + (uintptr_t)qi * kCapSlots;

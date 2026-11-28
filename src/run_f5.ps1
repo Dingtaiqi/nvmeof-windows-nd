@@ -51,7 +51,7 @@ $mxlInc = if ($env:ND_MLNX_INC) { $env:ND_MLNX_INC } else { "C:\Program Files\Me
 $inc = "/I`"$src`" /I`"$ndInc`""
 if (Test-Path $mxlInc) { $inc += " /I`"$mxlInc`"" }
 $cmd = "call `"$vsdev`" -arch=x64 -no_logo >nul 2>&1 && cd /d `"$src`" && " +
-       "cl /nologo /W4 /std:c++17 /EHsc $inc f5_interop.cpp " +
+       "cl /nologo /O2 /W4 /std:c++17 /EHsc $inc f5_interop.cpp " +
        "/Fe:f5_interop.exe /Fo:f5_interop.obj " +
        "/link /LIBPATH:`"$ndLib`" ndutil.lib ws2_32.lib advapi32.lib"
 Write-Host "building f5_interop.exe ..."
