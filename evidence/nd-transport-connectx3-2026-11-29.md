@@ -74,7 +74,7 @@ Five pairs per size used depth 16. Each pair used identical addresses, size, war
 - Rebuild from implementation commit `ad11d9536821` SHA-256 `5036d0db9384097c23faece718ba4385c53e815b63e2126bf6e9443a859efa7f`. It verified all 12 workload shapes again, including reverse bindings, 97-byte messages and queue depth 64. Its PE `.text` section had the same SHA-256 as the endurance build, `a739017f2e2ff73bcedc6b0e6d889fd79ed93b8aa8f81189a219a01eb5926c1d`.
 - Full endurance JSONL SHA-256 `d048c88cc3b8b15624f31d35a3c31b2732c34724052f5a8a63be677390459ae8`. The captured chunks reproduced this hash before the CSV was written.
 
-During a separate recovery run the receiver’s physical counter had advanced by 150,615,740 bytes before terminating the client. The server returned an error and a new pair verified all 257 messages on the same port.
+During a separate recovery run the receiver’s physical counter had advanced by 150,615,740 bytes before the runner ended the client. The server returned an error and a new pair verified all 257 messages on the same port. The final executable then repeated the full recovery suite twice on one port. The receiver had counted 72,333,460 and 66,613,360 bytes at the two interruptions. Both reconnects verified 257 messages.
 
 The final Rust STag diagnostic reported the same window and read limits on all four hardware addresses. F4 used the shared Rust check for a two-port pipeline run at 32 KiB per command and eight rounds. Its initiator and target both reported zero failures. Both F5 file backends then repeated the four-queue 128 MiB write, backing-file verification and readback with the hashes recorded below.
 
