@@ -81,3 +81,43 @@ pub unsafe fn registration_fits(adapter: *mut std::ffi::c_void, bytes: usize) ->
     }
     true
 }
+
+/// Logs the adapter capability block used by the STag window test.
+/// # Safety
+/// `adapter` must refer to a live IND2Adapter for the duration of the call.
+pub unsafe fn describe_test_window(adapter: *mut std::ffi::c_void, window_bytes: usize) {
+    use std::io::Write;
+    let mut log = std::io::stdout().lock();
+    match unsafe { query_raw(adapter.cast()) } {
+        Ok(info) => {
+            let _ = writeln!(
+                log,
+                "  adapter: MaxReg={} MiB  MaxWindow={} MiB  MaxXfer={} KiB",
+                info.MaxRegistrationSize >> 20,
+                info.MaxWindowSize >> 20,
+                info.MaxTransferLength >> 10
+            );
+            let _ = writeln!(
+                log,
+                "           MaxInboundReadLimit={}  MaxOutboundReadLimit={}",
+                info.MaxInboundReadLimit, info.MaxOutboundReadLimit
+            );
+            let _ = writeln!(
+                log,
+                "           MaxCallerData={}  MaxCalleeData={}  MaxReadSge={}  flags=0x{:X}",
+                info.MaxCallerData, info.MaxCalleeData, info.MaxReadSge, info.AdapterFlags
+            );
+            if info.MaxWindowSize < window_bytes {
+                let _ = writeln!(
+                    log,
+                    "  WARNING: adapter MaxWindowSize ({}) < test window ({})",
+                    info.MaxWindowSize, window_bytes
+                );
+            }
+        }
+        Err(reason) => {
+            // Capability reporting is advisory: the probe continues either way.
+            let _ = writeln!(log, "  adapter Query failed: {reason}");
+        }
+    }
+}

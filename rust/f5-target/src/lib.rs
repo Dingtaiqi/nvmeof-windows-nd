@@ -26,3 +26,11 @@ pub unsafe extern "C" fn f5_nd_registration_fits(
 ) -> i32 {
     i32::from(unsafe { nd_transport::registration_fits(adapter, bytes) })
 }
+
+/// # Safety
+/// The STag caller owns a live IND2Adapter until the diagnostic returns.
+#[cfg(feature = "nd-probe")]
+#[no_mangle]
+pub unsafe extern "C" fn f5_nd_describe_window(adapter: *mut std::ffi::c_void, bytes: usize) {
+    unsafe { nd_transport::describe_test_window(adapter, bytes) }
+}

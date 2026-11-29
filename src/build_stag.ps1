@@ -17,14 +17,17 @@ if (-not (Test-Path $mxlInc)) { Write-Host "WARN: Mellanox ndv2 include dir not 
 $inc = "/I`"$ndInc`""
 if (Test-Path $mxlInc) { $inc += " /I`"$mxlInc`"" }
 
+$extraLink = & "$src/build_nd_rust.ps1" -VsDevCmd $vsdev
+if (!$? -or !$extraLink) { exit 1 }
 $cmd = "call `"$vsdev`" -arch=x64 -no_logo >nul 2>&1 && cd /d `"$src`" && " +
-       "cl /nologo /W4 /std:c++17 /EHsc $inc stag_smoketest.cpp " +
+       "cl /nologo /W4 /std:c++17 /EHsc /MT $inc stag_smoketest.cpp " +
        "/Fe:stag_smoketest.exe /Fo:stag_smoketest.obj " +
-       "/link /LIBPATH:`"$ndLib`" ndutil.lib ws2_32.lib"
+       "/link /LIBPATH:`"$ndLib`" $extraLink ndutil.lib ws2_32.lib advapi32.lib"
 
 Write-Host "building stag_smoketest.exe ..."
 & cmd.exe /c $cmd 2>&1 | ForEach-Object { "  $_" }
 Write-Host "exit=$LASTEXITCODE"
+if ($LASTEXITCODE -ne 0 -or !(Test-Path "$src\stag_smoketest.exe")) { exit 1 }
 if (Test-Path "$src\stag_smoketest.exe") {
     Get-Item "$src\stag_smoketest.exe" | Select-Object Name, Length, LastWriteTime | Format-List
 }

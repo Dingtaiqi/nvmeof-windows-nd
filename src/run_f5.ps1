@@ -74,46 +74,11 @@ if ($NetworkDirectSdk) {
 $mxlInc = if ($env:ND_MLNX_INC) { $env:ND_MLNX_INC } else { "C:\Program Files\Mellanox\MLNX_VPI\IB\SDK\inc\ndv2" }
 $inc = "/I`"$src`" /I`"$ndInc`""
 if (Test-Path $mxlInc) { $inc += " /I`"$mxlInc`"" }
-$crt = "/MT"
-$defines = "/DF5_RUST_ND_PROBE"
-if ($RustFileBackend) { $defines += " /DF5_RUST_FILE_BACKEND" }
-$cargo = Get-Command cargo -ErrorAction SilentlyContinue
-if (-not $cargo) {
-    Write-Host "cargo was not found on PATH; install Rust or open a shell that has it"
-    exit 1
-}
-$rustCrate = Join-Path (Split-Path -Parent $src) "rust\f5-target"
-$manifest = Join-Path $rustCrate "Cargo.toml"
-$rustTarget = Join-Path $rustCrate "target"
-# Explicit MSVC triple: the C++ side is x64 MSVC, so a GNU-hosted default
-# toolchain must not decide which .lib format this build produces.
-$rustTriple = "x86_64-pc-windows-msvc"
-$rustLib = Join-Path $rustTarget "$rustTriple\release\f5_target.lib"
-Write-Host "building the Rust NetworkDirect adapter check (static CRT) ..."
-$oldFlags = $env:RUSTFLAGS
-$rustRc = 1
-try {
-    # Both sides must use the static MSVC CRT: /MT below and +crt-static here.
-    # Build inside VsDevCmd too, so rustc finds the same link.exe as cl.
-    $env:RUSTFLAGS = (($oldFlags, "-C target-feature=+crt-static") -join " ").Trim()
-    $rustCmd = "call `"$vsdev`" -arch=x64 -no_logo >nul 2>&1 && " +
-               "`"$($cargo.Source)`" build --manifest-path `"$manifest`" --lib --release --locked --features nd-probe " +
-               "--target $rustTriple --target-dir `"$rustTarget`""
-    & cmd.exe /c $rustCmd
-    $rustRc = $LASTEXITCODE
-} finally {
-    if ($null -eq $oldFlags) { Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue }
-    else { $env:RUSTFLAGS = $oldFlags }
-}
-if ($rustRc -ne 0 -or -not (Test-Path -LiteralPath $rustLib)) {
-    Write-Host "RUST BUILD FAILED (rc=$rustRc) - expected $rustLib"
-    exit 1
-}
-# Rust std's native dependencies plus the CNG API the backend names itself.
-# ndutil/ws2_32/advapi32 follow, because a static library is resolved left to right.
-$extraLink = "`"$rustLib`" bcrypt.lib ntdll.lib userenv.lib synchronization.lib"
+$defines = if ($RustFileBackend) { "/DF5_RUST_FILE_BACKEND" } else { "" }
+$extraLink = & "$src/build_nd_rust.ps1" -VsDevCmd $vsdev
+if (!$? -or !$extraLink) { exit 1 }
 $cmd = "call `"$vsdev`" -arch=x64 -no_logo >nul 2>&1 && cd /d `"$src`" && " +
-       "cl /nologo /O2 /W4 /std:c++17 /EHsc $crt $defines $inc f5_interop.cpp " +
+       "cl /nologo /O2 /W4 /std:c++17 /EHsc /MT $defines $inc f5_interop.cpp " +
        "/Fe:$exeName /Fo:$objName " +
        "/link /LIBPATH:`"$ndLib`" $extraLink ndutil.lib ws2_32.lib advapi32.lib"
 Write-Host "building $exeName ..."

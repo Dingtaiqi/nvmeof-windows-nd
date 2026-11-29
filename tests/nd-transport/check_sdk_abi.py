@@ -102,10 +102,25 @@ def check_live(sdk, directory, program):
     report = subprocess.check_output([str(program), "probe", "--json"], text=True, timeout=30)
     compare_inventory(oracle, json.loads(report))
 
+def check_f5(sdk, directory, library):
+    source = Path(__file__).with_name("f5_registration.c").resolve()
+    subprocess.run(["cl", "/nologo", "/W4", "/WX", "/O2", "/MT", "/std:c11",
+                    f"/I{sdk / 'include'}", str(source), "/Fef5-registration.exe", "/link",
+                    str(library), "bcrypt.lib", "advapi32.lib", "ws2_32.lib", "ntdll.lib",
+                    "userenv.lib", "synchronization.lib"], cwd=directory, check=True)
+    log = subprocess.check_output([str(directory / "f5-registration.exe")], text=True, timeout=30)
+    for diagnostic, count in [("MaxInboundReadLimit=3  MaxOutboundReadLimit=8", 2),
+                              ("flags=0xA9", 2), ("MaxWindowSize (4096) < test window (4097)", 1),
+                              ("WARNING:", 1), ("adapter Query failed", 1)]:
+        if log.count(diagnostic) != count:
+            raise ValueError(f"Unexpected STag diagnostic {diagnostic!r}\n{log}")
+    print(log, end="")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", type=Path, help="Also compare the local inventory of this Rust CLI against the SDK")
+    parser.add_argument("--f5-lib", type=Path, help="Check the registration guard in an F5 Rust static library")
     options = parser.parse_args()
     sdk = Path(os.environ["NETWORKDIRECT_SDK"]).resolve(strict=True)
     with TemporaryDirectory() as temporary:
@@ -113,3 +128,5 @@ if __name__ == "__main__":
         compare(sdk, directory)
         if options.probe:
             check_live(sdk, directory, options.probe.resolve(strict=True))
+        if options.f5_lib:
+            check_f5(sdk, directory, options.f5_lib.resolve(strict=True))

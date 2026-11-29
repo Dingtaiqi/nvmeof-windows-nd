@@ -54,6 +54,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include "nd_adapter_rust.h"
 
 #pragma comment(lib, "Ws2_32.lib")
 
@@ -227,32 +228,7 @@ struct Nd {
                                    sizeof(local), (VOID**)&adapter);
         if (FAILED(hr)) { printf("NdOpenAdapter failed 0x%08X\n", (unsigned)hr); return false; }
 
-        // What does this adapter actually claim to support?  Everything the
-        // NVMe-oF design depends on (window size, read limits, private-data
-        // size) is bounded by these, and a zero here explains a later failure
-        // instantly instead of after an afternoon.
-        {
-            ND2_ADAPTER_INFO ai = {};
-            ai.InfoVersion = ND_VERSION_2;
-            ULONG len = sizeof(ai);
-            hr = adapter->Query(&ai, &len);
-            if (SUCCEEDED(hr)) {
-                printf("  adapter: MaxReg=%llu MiB  MaxWindow=%llu MiB  MaxXfer=%u KiB\n",
-                       (unsigned long long)(ai.MaxRegistrationSize >> 20),
-                       (unsigned long long)(ai.MaxWindowSize >> 20),
-                       ai.MaxTransferLength >> 10);
-                printf("           MaxInboundReadLimit=%u  MaxOutboundReadLimit=%u\n",
-                       ai.MaxInboundReadLimit, ai.MaxOutboundReadLimit);
-                printf("           MaxCallerData=%u  MaxCalleeData=%u  MaxReadSge=%u  flags=0x%X\n",
-                       ai.MaxCallerData, ai.MaxCalleeData, ai.MaxReadSge, ai.AdapterFlags);
-                if (ai.MaxWindowSize < kWinLen) {
-                    printf("  WARNING: adapter MaxWindowSize (%llu) < test window (%llu)\n",
-                           (unsigned long long)ai.MaxWindowSize, (unsigned long long)kWinLen);
-                }
-            } else {
-                printf("  adapter Query failed 0x%08X\n", (unsigned)hr);
-            }
-        }
+        f5_nd_describe_window(adapter, kWinLen);
 
         hr = adapter->CreateOverlappedFile(&ovFile);
         if (FAILED(hr)) { printf("CreateOverlappedFile 0x%08X\n", (unsigned)hr); return false; }

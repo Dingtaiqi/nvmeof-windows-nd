@@ -54,6 +54,7 @@
 // helpers) are what makes acceptChecked() below able to validate a connection the
 // way a Linux target does.
 #include "nvmeof_wire.h"
+#include "nd_adapter_rust.h"
 
 namespace nvmeof {
 
@@ -123,9 +124,6 @@ static inline const char* ndStr(HRESULT hr, char* buf, size_t n) {
 // ---------------------------------------------------------------------------
 //  Device: one adapter plus one registered region shared by every queue.
 // ---------------------------------------------------------------------------
-#ifdef F5_RUST_ND_PROBE
-extern "C" int f5_nd_registration_fits(void* adapter, size_t regionBytes);
-#endif
 struct Device {
     IND2Adapter*      adapter = nullptr;
     IND2MemoryRegion* mr = nullptr;
@@ -152,29 +150,7 @@ struct Device {
         // operation on it fail, which presents as "the peer's Receive was
         // cancelled" rather than as a registration error.  Report the ceiling
         // next to what we asked for so that failure mode is self-diagnosing.
-#ifdef F5_RUST_ND_PROBE
         if (!f5_nd_registration_fits(adapter, regionBytes)) return false;
-#else
-        {
-            ND2_ADAPTER_INFO info = {};
-            info.InfoVersion = ND_VERSION_2;
-            ULONG sz = sizeof(info);
-            if (SUCCEEDED(adapter->Query(&info, &sz))) {
-                printf("  adapter: maxRegistration=%llu MiB maxWindow=%llu MiB "
-                       "maxTransfer=%u MiB\n",
-                       (unsigned long long)(info.MaxRegistrationSize >> 20),
-                       (unsigned long long)(info.MaxWindowSize >> 20),
-                       (unsigned)(info.MaxTransferLength >> 20));
-                if (regionBytes > info.MaxRegistrationSize) {
-                    printf("  FATAL: asked to register %zu MiB but the adapter caps "
-                           "a single registration at %llu MiB\n",
-                           regionBytes >> 20,
-                           (unsigned long long)(info.MaxRegistrationSize >> 20));
-                    return false;
-                }
-            }
-        }
-#endif
         event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
         ov.hEvent = event;
         hr = adapter->CreateMemoryRegion(IID_IND2MemoryRegion, ovFile, (VOID**)&mr);

@@ -25,7 +25,9 @@ $nd = '.\target\release\nd-transport.exe'
 
 To test failure handling, run `..\..\tests\nd-transport\recovery.ps1` with the same `-Program`, `-ServerAddress`, `-ClientAddress` and `-Port` and a fresh `-OutputDirectory`. It checks a listener timeout and a handshake mismatch. It then ends its own client after observing at least 8 MiB on the receiver and verifies a new transfer on the same port. To compare the Rust inventory with a separately compiled C SDK client, run `python ..\..\tests\nd-transport\check_sdk_abi.py --probe target\release\nd-transport.exe` from an x64 Visual Studio developer shell.
 
-微软的 USB4 NDv2 提供程序支持双边 Send/Receive。基准为注册内存做页对齐，使用二次幂深度的完成队列，并以零读额度协商连接。USB4 双机实测、单边 RDMA Read/Write 和 StorPort 磁盘性能各自需要对应的验证环境。[Microsoft USB4 provider](https://github.com/microsoft/windows-usb4-rdma) · [ConnectX-3 Pro hardware results](evidence/nd-transport-connectx3-2026-11-29.md)
+The STag smoke test uses the Rust query to print window, read and private-data limits. F3, F4, F5, F6 and F7 use it for their registration-size checks. The five `run_f*.ps1` entry points listed here accept `-BuildOnly`. Set `ND_NDUTIL_INC` and `ND_NDUTIL_LIB` to the SDK’s `include` and `lib\x64` directories for the milestone builds. The standalone completion-queue test also builds directly against the SDK. [Shared Rust build](src/build_nd_rust.ps1) · [STag build](src/build_stag.ps1)
+
+微软 USB4 NDv2 提供程序 v0.1.1 支持双边 Send/Receive，并将双向读额度报告为零。基准为注册内存做页对齐，使用二次幂深度的完成队列，以零读额度协商连接。USB4 双机实测、单边 RDMA Read/Write 和 StorPort 磁盘性能各自需要对应的验证环境。[USB4 内存注册约束](https://github.com/microsoft/windows-usb4-rdma/blob/v0.1.1/src/ndprov/ndprov.cpp#L1092-L1108) · [USB4 适配器能力](https://github.com/microsoft/windows-usb4-rdma/blob/v0.1.1/src/ndprov/ndprov.cpp#L4375-L4388) · [完成队列深度](https://github.com/microsoft/windows-usb4-rdma/blob/v0.1.1/src/ndprov/RdmaIoctl.h#L226) · [ConnectX-3 Pro hardware results](evidence/nd-transport-connectx3-2026-11-29.md)
 
 ## What has been verified
 

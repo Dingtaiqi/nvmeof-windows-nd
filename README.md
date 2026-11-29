@@ -27,7 +27,7 @@ $env:ND_VS_DIR = 'C:\Program Files\Microsoft Visual Studio\2022\Community'
 
 The outputs are `src\driver\sym\d2\nvmeofnd2.sys` (TCP) and `src\driver\sym\rdma\nvmeofrdma.sys` (RDMA). Package the selected driver with its INF and catalog, sign it with a test certificate trusted by the Windows test machine, and enable test signing on that machine. [Packaging script](tools/package_nvmetcp_test.ps1)
 
-For F5, install Rust for x64 MSVC, extract the NetworkDirect 2.0.1 SDK and run `.\src\run_f5.ps1 -BuildOnly -NetworkDirectSdk 'C:\sdk\NetworkDirect'`. Both F5 file backends use the Rust adapter check before registering their memory. The SDK root contains `include` and `lib\x64`. [NetworkDirect SDK](https://www.nuget.org/packages/NetworkDirect/2.0.1)
+For F5, install Rust for x64 MSVC, extract the NetworkDirect 2.0.1 SDK and run `.\src\run_f5.ps1 -BuildOnly -NetworkDirectSdk 'C:\sdk\NetworkDirect'`. The STag smoke test and F3 through F7 share the Rust adapter query. Both F5 file backends check the registration ceiling before allocating their memory. The SDK root contains `include` and `lib\x64`. [NetworkDirect SDK](https://www.nuget.org/packages/NetworkDirect/2.0.1)
 
 ## Inspect an RDMA adapter and measure the link
 

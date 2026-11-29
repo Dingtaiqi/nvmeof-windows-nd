@@ -2,7 +2,7 @@
 
 //! NDv2 runtime ownership and adapter address inventory.
 //!
-//! This module is the RAII layer over the raw [`crate::ffi`] surface. A
+//! This module is the RAII layer over the raw `crate::ffi` surface. A
 //! [`Runtime`] owns the process-wide NetworkDirect and Winsock startup, an
 //! [`Adapter`] owns exactly one `IND2Adapter` reference returned by
 //! `NdOpenAdapter`, and [`Adapter::info`] reads the adapter limits through the
@@ -246,7 +246,7 @@ pub struct Adapter<'a> {
 
 impl Adapter<'_> {
     /// The borrowed raw interface pointer, valid until this adapter is
-    /// dropped. Borrowed C ABI entry points may pass it to [`query_raw`].
+    /// dropped. Borrowed C ABI entry points may pass it to `query_raw`.
     pub fn raw(&self) -> *mut ffi::IND2Adapter {
         self.raw
     }
