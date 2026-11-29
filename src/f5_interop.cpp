@@ -2163,7 +2163,8 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
         if (h != INVALID_HANDLE_VALUE && ok) {
             uint8_t* buf = dev.region(kXferOff);
             uint64_t done = 0;
-            ULONGLONG t0 = GetTickCount64();
+            const long long copyStarted = nowUs();
+            long long nextProgress = copyStarted + 1000000;
             while (done < nsze) {
                 uint32_t n = (uint32_t)((nsze - done) < chunkBlocks ? (nsze - done)
                                                                    : chunkBlocks);
@@ -2197,13 +2198,24 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
                     }
                 }
                 done += n;
-                if ((done % 2048) == 0 || done == nsze)
-                    printf("    %llu / %llu blocks (%.0f%%)\n",
-                           (unsigned long long)done, (unsigned long long)nsze,
-                           100.0 * (double)done / (double)nsze);
+                // stdout is unbuffered. A redirected progress line can block
+                // on local file I/O, so limit progress to one update per second.
+                if ((done % 2048) == 0 && done != nsze) {
+                    const long long now = nowUs();
+                    if (now >= nextProgress) {
+                        printf("    %llu / %llu blocks (%.0f%%)\n",
+                               (unsigned long long)done, (unsigned long long)nsze,
+                               100.0 * (double)done / (double)nsze);
+                        nextProgress = now + 1000000;
+                    }
+                }
             }
+            const long long transferFinished = nowUs();
             if (isDump) {
-                FlushFileBuffers(h);
+                if (!FlushFileBuffers(h)) {
+                    printf("    cannot flush '%s' (error %lu)\n", path, GetLastError());
+                    ok = false;
+                }
             } else if (ok) {
                 // A push that is not flushed is a push the peer may lose on a power
                 // cut; the whole point is that the bytes are on the medium.
@@ -2214,8 +2226,16 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
                     ok = false;
                 }
             }
+            const long long flushFinished = nowUs();
             CloseHandle(h);
-            double secs = (double)(GetTickCount64() - t0) / 1000.0;
+            const double secs = (double)(nowUs() - copyStarted) / 1000000.0;
+            if (ok) {
+                printf("    %llu / %llu blocks (100%%)\n",
+                       (unsigned long long)done, (unsigned long long)nsze);
+                printf("    transfer %.3f s, flush %.3f s\n",
+                       (double)(transferFinished - copyStarted) / 1000000.0,
+                       (double)(flushFinished - transferFinished) / 1000000.0);
+            }
             char d[192];
             sprintf_s(d, "%llu bytes in %.2f s (%.1f MiB/s), %s",
                       (unsigned long long)total, secs,
