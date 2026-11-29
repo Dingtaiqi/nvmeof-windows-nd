@@ -1,6 +1,6 @@
 # Windows 上的 NVMe over Fabrics（NVMe-oF）
 
-[English](README.md) · [测试记录](TESTING.md#中文实测记录)
+[English](README.md) · [测试记录](TESTING.md#中文实测记录) · [开发路线](ROADMAP.md)
 
 这个项目让 Windows 把远端导出的 NVMe 命名空间当作磁盘使用。它提供 **NVMe/TCP** 和 **NVMe/RDMA** 两个原生 x64 StorPort 驱动。连接后，可以在“磁盘管理”或 `Get-Disk` 中找到这块盘，将它联机、挂载已有分区并分配盘符。
 
