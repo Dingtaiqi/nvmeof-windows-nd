@@ -120,3 +120,40 @@ The backing image after Flush and the initiator readback matched the seed SHA-25
 Native StorPort mounting, FUA readback and NTFS recovery against the Rust-backed target passed in the software NDK guest. The physical repeat is pending because the prior RDMA driver package removal requires a workstation restart. The remaining C++ migration stages are the NetworkDirect target queue adapter, the user-mode initiator and the iSCSI bridge.
 
 接入 Rust 的 F5 已通过虚拟机里的 StorPort 挂盘、FUA 读回和 NTFS 恢复测试。实体机正在等待重启以完成旧 RDMA 驱动卸载，之后才能复测这些场景。后续 C++ 迁移依次覆盖目标端的 NetworkDirect 队列适配、用户态发起端和 iSCSI 桥。
+
+### Copy timing and long-tail stalls / 传输计时与长尾
+
+The follow-up used the same 128 MiB workload, adapters and file backends. With the original copy client, ten rounds per backend produced median write throughput of 176.540 MiB/s for C++ and 175.587 MiB/s for Rust. Median read throughput was 165.567 and 167.464 MiB/s, respectively. In a 32.588 MiB/s C++ read, 3.250 s elapsed outside the timed NVMe commands, local file I/O and final flush. The original client printed an unbuffered progress line per MiB.
+
+随后用相同的 128 MiB 负载给两个后端各跑十轮。写入吞吐中位数分别为 C++ 176.540 MiB/s、Rust 175.587 MiB/s，第一次测试中的 10.9% 差距未复现。一轮 C++ 读取降到 32.588 MiB/s，其中 3.250 秒落在 NVMe 命令、本地文件读写和最终刷盘的计时区间之外。原发起端每传输 1 MiB 输出一行无缓冲进度。
+
+The next 24 rounds interleaved the original client and a client that printed progress at most once per second. Both used the same target executables and measured command time, initiator file I/O, transfer time and the final flush separately. Each row gives the medians across six 128 MiB rounds. Command p99 covers command submission through completion. The transfer interval ends before the final flush, which is included in end-to-end throughput.
+
+后续交错跑了 24 轮，对比原发起端和将进度限制为每秒一次的版本。表中每项为六轮的中位数。传输时间单列，端到端吞吐计入最后一次刷盘，命令 p99 记录从提交到完成的延迟。
+
+| File backend / 文件后端 | Progress / 进度输出 | Write / read transfer (ms) | Write / read end-to-end (MiB/s) | Write / read command p99 (µs) |
+| --- | --- | ---: | ---: | ---: |
+| C++ | Per MiB / 每 MiB | 620.3 / 665.2 | 143.8 / 98.7 | 166.5 / 178.0 |
+| C++ | Rate limited / 每秒 | 223.5 / 246.2 | 254.0 / 176.7 | 189.0 / 165.0 |
+| Rust | Per MiB / 每 MiB | 611.0 / 672.3 | 148.9 / 165.5 | 169.5 / 165.0 |
+| Rust | Rate limited / 每秒 | 223.3 / 273.1 | 236.5 / 154.7 | 182.0 / 190.0 |
+
+After the progress change, the median time outside commands and local file I/O within the transfer interval dropped from 395–406 ms to 0.19–0.26 ms. In the rate-limited runs, target file write p99 medians were 119 µs for C++ and 118.5 µs for Rust. The slowest C++ write spent 4.061 s in the target file flush. The slowest Rust read spent 1.412 s flushing the local dump after transferring data in 281 ms. The end-to-end read median for Rust fell in this run as the final flush varied.
+
+限频后，传输区间内未归入命令或本地文件读写的中位耗时由 395–406 ms 降到 0.19–0.26 ms。目标端文件写入 p99 中位数为 C++ 119 µs、Rust 118.5 µs。最慢的 C++ 写入在目标文件刷盘阶段花了 4.061 秒。最慢的 Rust 读取用 281 ms 完成传输，随后本地读回文件刷盘花了 1.412 秒。本轮 Rust 读的端到端中位数受刷盘波动影响。
+
+The release client now rate-limits intermediate progress, reports transfer and flush time, and returns failure if the final local dump flush fails. Six physical rounds with this build, three per backend, produced twelve timed copies. Both ports' physical RDMA byte counters increased in every transfer. All six backing images and corresponding readbacks matched the seed SHA-256. The profile logs have SHA-256 `EA4D8DF22530EC88572B24081848E4B7ACD43205A825C8FB7C4013B1159A5F51` and `83653E534CEF98A4A4FA7D35FE7DE5044BD19D63CBCA8F528EEB690CC574D5B3`.
+
+正式版发起端分别报告传输和刷盘时间，本地读回文件刷盘失败会返回错误。正式构建通过物理回环上每种后端三轮、共十二次复制，两个端口的实际 RDMA 字节计数均增加，镜像和读回与源文件的 SHA-256 一致。
+
+The physical loop also exercised a separate 2 TiB + 64 MiB sparse image for each backend. Four I/O queues connected. A 64 KiB FUA write and readback at LBA `0x100000800` passed with both targets. After Flush, an independent read of each backing file returned SHA-256 `1A414C4F3664D4F031E79F7708FB8110F2842D0E3AAEEEEF179535E357D732F1`. The two adjacent sectors remained zero and both cable ports recorded RDMA activity.
+
+另用两份独立的 2 TiB + 64 MiB 稀疏镜像跑物理回环。C++ 和 Rust 后端均建立四条 I/O 队列，完成 LBA `0x100000800` 上的 64 KiB FUA 写入、读回及 Flush。独立读取两份镜像校验一致，相邻两个扇区保持为零，两路物理口均有 RDMA 收发。
+
+### Large StorPort namespace and recovery / 大容量挂盘与重连
+
+The Windows Server 2025 guest and the software NDK provider mounted the Rust-backed F5 namespace of 2 TiB + 64 MiB. At LBA `0x100000800`, a 32 KiB SCSI WRITE(16) with FUA matched an independent backing-file read before explicit Flush. READ(16) returned the same data. A 48 MiB NTFS partition at byte offset 2,199,027,449,856 mounted successfully.
+
+The guest refused a different image of the same size with `STATUS_WRONG_VOLUME`. It then reopened the original target twenty times, each time retaining the disk UniqueId and the SHA-256 of the latest flushed NTFS file. For the offline-disk procedure, target restart to verified remount was 0.997–28.775 s. Most rounds took about 28 s, consistent with the 30 s idle heartbeat interval. The current native miniport also compiled with WDK 10.0.26100.0.
+
+Windows Server 2025 客机通过软件 NDK 提供程序挂载接入 Rust 后端的 2 TiB + 64 MiB 命名空间。对 LBA `0x100000800` 执行 32 KiB WRITE(16) FUA，显式 Flush 前已从镜像独立读到对应数据，READ(16) 也校验一致。客机挂载了起始位置超过 2 TiB 的 48 MiB NTFS 分区。换成同容量的别份镜像时正确返回 `STATUS_WRONG_VOLUME`。原镜像完成二十次重连，保留同一磁盘标识及每轮已刷盘文件的校验值。原生 miniport 已用 WDK 10.0.26100.0 编译通过。
