@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "f5-target"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Standard-library-only NVMe-oF target used by the F5 loopback fixture"
+
+[lib]
+name = "f5_target"
+path = "src/lib.rs"
+# F3 through F7 link the shared adapter check through this staticlib. The
+# library target also supports the standalone Rust binary and its tests.
+crate-type = ["staticlib", "lib"]
+
+[[bin]]
+name = "f5-target"
+path = "src/main.rs"
+
+[features]
+nd-probe = ["dep:nd-transport"]
+
+[dependencies]
+nd-transport = { path = "../nd-transport", default-features = false, optional = true }

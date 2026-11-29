@@ -18,6 +18,10 @@ param(
     # lives here and nowhere else: a second copy in another script is a second thing
     # to keep in step, and the one that drifts is the one that is not being run.
     [switch]$BuildOnly,
+    # Opt-in namespace file backend: build (only) f5_interop_rust_file.exe with
+    # F5_RUST_FILE_BACKEND and the Rust staticlib.  This never runs the suite and
+    # selects the file backend independently of the shared Rust adapter check.
+    [switch]$RustFileBackend,
     # DH-HMAC-CHAP: make our TARGET require authentication from the host, using this
     # "DHHC-1:.." key.  Empty means the target accepts a host without auth, which is
     # what every non-auth test in this project expects.
@@ -43,7 +47,9 @@ param(
 # the Linux box against port 4420.
 $ErrorActionPreference = "Continue"
 $src = $PSScriptRoot            # 脚本自己所在目录：clone 到哪都能跑
-$exe = "$src\f5_interop.exe"
+$exeName = if ($RustFileBackend) { "f5_interop_rust_file.exe" } else { "f5_interop.exe" }
+$objName = if ($RustFileBackend) { "f5_interop_rust_file.obj" } else { "f5_interop.obj" }
+$exe = "$src\$exeName"
 
 $vs = $env:ND_VS_DIR
 if (-not $vs) {
@@ -68,11 +74,14 @@ if ($NetworkDirectSdk) {
 $mxlInc = if ($env:ND_MLNX_INC) { $env:ND_MLNX_INC } else { "C:\Program Files\Mellanox\MLNX_VPI\IB\SDK\inc\ndv2" }
 $inc = "/I`"$src`" /I`"$ndInc`""
 if (Test-Path $mxlInc) { $inc += " /I`"$mxlInc`"" }
+$defines = if ($RustFileBackend) { "/DF5_RUST_FILE_BACKEND" } else { "" }
+$extraLink = & "$src/build_nd_rust.ps1" -VsDevCmd $vsdev
+if (!$? -or !$extraLink) { exit 1 }
 $cmd = "call `"$vsdev`" -arch=x64 -no_logo >nul 2>&1 && cd /d `"$src`" && " +
-       "cl /nologo /O2 /W4 /std:c++17 /EHsc $inc f5_interop.cpp " +
-       "/Fe:f5_interop.exe /Fo:f5_interop.obj " +
-       "/link /LIBPATH:`"$ndLib`" ndutil.lib ws2_32.lib advapi32.lib"
-Write-Host "building f5_interop.exe ..."
+       "cl /nologo /O2 /W4 /std:c++17 /EHsc /MT $defines $inc f5_interop.cpp " +
+       "/Fe:$exeName /Fo:$objName " +
+       "/link /LIBPATH:`"$ndLib`" $extraLink ndutil.lib ws2_32.lib advapi32.lib"
+Write-Host "building $exeName ..."
 Remove-Item $exe -ErrorAction SilentlyContinue
 $buildOut = & cmd.exe /c $cmd 2>&1
 $buildRc = $LASTEXITCODE
@@ -81,6 +90,7 @@ if ($buildRc -ne 0 -or -not (Test-Path $exe)) {
     Write-Host "BUILD FAILED (rc=$buildRc) - refusing to run a stale binary"
     exit 1
 }
+if ($RustFileBackend) { Write-Host "build only (Rust file backend): OK"; exit 0 }
 if ($BuildOnly) { Write-Host "build only: OK"; exit 0 }
 $srcFile = Join-Path $src "f5_interop.cpp"
 $hdr = Join-Path $src "nvmeof_wire.h"

@@ -4,7 +4,8 @@ param(
     [int]$timeoutSec = 90,
     [string]$serverIp = "192.168.100.2",
     [string]$clientLocalIp = "192.168.100.3",
-    [int]$port = 54350
+    [int]$port = 54350,
+    [switch]$BuildOnly
 )
 $ErrorActionPreference = "Continue"
 $src = $PSScriptRoot            # 脚本自己所在目录：clone 到哪都能跑
@@ -17,10 +18,12 @@ $ndLib = if ($env:ND_NDUTIL_LIB) { $env:ND_NDUTIL_LIB } else { "D:\rdma\NetworkD
 $mxlInc = if ($env:ND_MLNX_INC) { $env:ND_MLNX_INC } else { "C:\Program Files\Mellanox\MLNX_VPI\IB\SDK\inc\ndv2" }
 $inc = "/I`"$src`" /I`"$ndInc`""
 if (Test-Path $mxlInc) { $inc += " /I`"$mxlInc`"" }
+$extraLink = & "$src/build_nd_rust.ps1" -VsDevCmd $vsdev
+if (!$? -or !$extraLink) { exit 1 }
 $cmd = "call `"$vsdev`" -arch=x64 -no_logo >nul 2>&1 && cd /d `"$src`" && " +
-       "cl /nologo /W4 /std:c++17 /EHsc $inc f3_io.cpp " +
+       "cl /nologo /W4 /std:c++17 /EHsc /MT $inc f3_io.cpp " +
        "/Fe:f3_io.exe /Fo:f3_io.obj " +
-       "/link /LIBPATH:`"$ndLib`" ndutil.lib ws2_32.lib"
+       "/link /LIBPATH:`"$ndLib`" $extraLink ndutil.lib ws2_32.lib advapi32.lib"
 Write-Host "building f3_io.exe ..."
 Remove-Item $exe -ErrorAction SilentlyContinue
 $buildOut = & cmd.exe /c $cmd 2>&1
@@ -40,6 +43,7 @@ if ((Get-Item $srcFile).LastWriteTime -gt (Get-Item $exe).LastWriteTime) {
     Write-Host "BUILD STALE: source is newer than the exe - refusing to run"
     exit 1
 }
+if ($BuildOnly) { Write-Host "F3 build passed"; exit 0 }
 
 # Serialise the test suites.  Running one suite while another's processes are
 # still winding down produces a spurious failure that looks like a real

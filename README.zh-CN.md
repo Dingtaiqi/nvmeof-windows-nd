@@ -1,6 +1,6 @@
 # Windows 上的 NVMe over Fabrics（NVMe-oF）
 
-[English](README.md) · [测试记录](TESTING.md#中文实测记录)
+[English](README.md) · [测试记录](TESTING.md#中文实测记录) · [开发路线](ROADMAP.md)
 
 这个项目让 Windows 把远端导出的 NVMe 命名空间当作磁盘使用。它提供 **NVMe/TCP** 和 **NVMe/RDMA** 两个原生 x64 StorPort 驱动。连接后，可以在“磁盘管理”或 `Get-Disk` 中找到这块盘，将它联机、挂载已有分区并分配盘符。
 
@@ -27,7 +27,20 @@ $env:ND_VS_DIR = 'C:\Program Files\Microsoft Visual Studio\2022\Community'
 
 TCP 产物是 `src\driver\sym\d2\nvmeofnd2.sys`，RDMA 产物是 `src\driver\sym\rdma\nvmeofrdma.sys`。安装前将所选驱动与 INF、CAT 一起打包，用测试机信任的证书签名，并在该机启用测试签名。[驱动打包脚本](tools/package_nvmetcp_test.ps1)
 
-如果需要 F5，解压 NetworkDirect 2.0.1 SDK 后运行 `.\src\run_f5.ps1 -BuildOnly -NetworkDirectSdk 'C:\sdk\NetworkDirect'`。把路径改为包含 `include` 和 `lib\x64` 的目录。[NetworkDirect SDK](https://www.nuget.org/packages/NetworkDirect/2.0.1)
+构建 F5 需要安装 x64 MSVC 版 Rust，并解压 NetworkDirect 2.0.1 SDK。运行 `.\src\run_f5.ps1 -BuildOnly -NetworkDirectSdk 'C:\sdk\NetworkDirect'`，将路径改为包含 `include` 和 `lib\x64` 的目录。STag 测试与 F3 到 F7 共用同一份 Rust 适配器查询。F5 的两个文件后端都会在分配内存前检查注册上限。[NetworkDirect SDK](https://www.nuget.org/packages/NetworkDirect/2.0.1)
+
+## 探测 RDMA 网卡并测试链路
+
+在 Windows 上使用 x64 MSVC 版 Rust 和上述 SDK 构建工具。探测结果按 NDv2 地址列出适配器 ID、注册内存上限、队列深度及网卡声明的读能力。
+
+```powershell
+cd rust/nd-transport
+$env:NETWORKDIRECT_SDK = 'C:\sdk\NetworkDirect'
+cargo build --release --locked
+.\target\release\nd-transport.exe probe --json
+```
+
+同一个工具可以绑定两端的 IPv4 地址，测量 Send/Receive 的完整往返延迟和单向吞吐。单机双口用网线直连时，验收脚本会检查两个物理端口的 RDMA 收发计数。[运行示例与指标口径](TESTING.md#rust-networkdirect-transport)
 
 ## 挂载一个命名空间
 
