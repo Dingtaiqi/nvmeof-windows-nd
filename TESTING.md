@@ -146,6 +146,10 @@ The release client now rate-limits intermediate progress, reports transfer and f
 
 正式版发起端分别报告传输和刷盘时间，本地读回文件刷盘失败会返回错误。正式构建通过物理回环上每种后端三轮、共十二次复制，两个端口的实际 RDMA 字节计数均增加，镜像和读回与源文件的 SHA-256 一致。
 
+The production client also copied 512 MiB images in four spaced rounds, two per backend. All eight writes and reads had the expected final 100% progress line, intermediate progress within the rate limit, matching SHA-256 and physical RDMA activity on both ports.
+
+正式构建另分四轮复制 512 MiB 文件盘，每种后端两轮。八次传输均通过中途进度限频、最终 100% 进度、SHA-256 和双端口物理 RDMA 收发检查。
+
 The physical loop also exercised a separate 2 TiB + 64 MiB sparse image for each backend. Four I/O queues connected. A 64 KiB FUA write and readback at LBA `0x100000800` passed with both targets. After Flush, an independent read of each backing file returned SHA-256 `1A414C4F3664D4F031E79F7708FB8110F2842D0E3AAEEEEF179535E357D732F1`. The two adjacent sectors remained zero and both cable ports recorded RDMA activity.
 
 另用两份独立的 2 TiB + 64 MiB 稀疏镜像跑物理回环。C++ 和 Rust 后端均建立四条 I/O 队列，完成 LBA `0x100000800` 上的 64 KiB FUA 写入、读回及 Flush。独立读取两份镜像校验一致，相邻两个扇区保持为零，两路物理口均有 RDMA 收发。
@@ -157,3 +161,21 @@ The Windows Server 2025 guest and the software NDK provider mounted the Rust-bac
 The guest refused a different image of the same size with `STATUS_WRONG_VOLUME`. It then reopened the original target twenty times, each time retaining the disk UniqueId and the SHA-256 of the latest flushed NTFS file. For the offline-disk procedure, target restart to verified remount was 0.997–28.775 s. Most rounds took about 28 s, consistent with the 30 s idle heartbeat interval. The current native miniport also compiled with WDK 10.0.26100.0.
 
 Windows Server 2025 客机通过软件 NDK 提供程序挂载接入 Rust 后端的 2 TiB + 64 MiB 命名空间。对 LBA `0x100000800` 执行 32 KiB WRITE(16) FUA，显式 Flush 前已从镜像独立读到对应数据，READ(16) 也校验一致。客机挂载了起始位置超过 2 TiB 的 48 MiB NTFS 分区。换成同容量的别份镜像时正确返回 `STATUS_WRONG_VOLUME`。原镜像完成二十次重连，保留同一磁盘标识及每轮已刷盘文件的校验值。原生 miniport 已用 WDK 10.0.26100.0 编译通过。
+
+### Windows-to-Windows sustained test / Windows 双机持续验证
+
+The guest mounted an 80 MiB NTFS disk exported by the current Rust-backed F5 build on another Windows machine. The software NDK provider used a loopback-only SSH forward between the two hosts. Before explicit SCSI Flush, the Windows target independently read the FUA payload from the backing file and matched its SHA-256. The guest then completed 140 file write, flush and checksum samples over 104 minutes and 17 seconds. Four target process restarts retained the same disk identifier, drive letter and most recent flushed file. From target restart acknowledgment to verified guest recovery, the four checks took 19.774–27.957 s.
+
+Windows 客机挂载另一台 Windows 上由当前 Rust 后端导出的 80 MiB NTFS 盘。双机通过只监听回环地址的 SSH 转发和软件 NDK 通信。显式 SCSI Flush 之前，Windows 目标机独立读到 FUA 写入的数据，校验一致。客机在 104 分 17 秒内完成 140 次文件写入、刷盘和校验。四次目标进程重启均保留磁盘标识、盘符和最近已刷盘的文件。从目标重启确认到客机数据校验通过，四次用时 19.774–27.957 秒。
+
+The target executable and guest log have SHA-256 `E85E42BB9A63E593B2C2A5F68729734ABBEACF9D3429BE3C6DD4F0B622FC9083` and `76DE1B25436B50FA01AA14E09A4178966FB80A0169A1538BAC3B99756A342BDA`, respectively.
+
+### Recovery during active I/O / 活动 I/O 中断与恢复
+
+The software NDK guest ran 4 KiB direct random I/O with fio 3.41 at application queue depth 8. In eight runs the target stopped after I/O was active and restarted after a five-second pause. Four read jobs and four write jobs completed with fio error zero. The original disk UniqueId, the durable marker file and the independent read test file retained their hashes. The test includes an explicit flush before interruption for the files whose hashes are compared.
+
+软件 NDK 客机用 fio 3.41 运行 4 KiB 直接随机 I/O，应用队列深度为 8。确认 I/O 已开始后停止 F5，停五秒再启动。四轮随机读和四轮随机写均完成，fio 错误码全为 0。磁盘标识一致，故障前已刷盘的标记文件和独立的读取测试文件校验值均一致。
+
+One read trial held the target down for 30 s and one write trial held it down for 55 s. In both cases fio remained active until the target returned. Both jobs then completed with error zero, and the original disk and the two protected checksums were verified again. An earlier trial that waited for fio to finish with the target still down obtained no fio completion record. Relaunching the original namespace restored the disk and its flushed marker. A bound on request completion during a sustained outage remains unverified.
+
+另有一次读负载断开 30 秒、一次写负载断开 55 秒。两次 fio 都在目标恢复后才完成，错误码为 0，磁盘标识和两份受保护的文件校验一致。前一轮让目标持续停止时，等待期间未取得 fio 完成记录，重新启动原目标后才读回已刷盘的标记。目标持续不可达时，活动 I/O 能否限时结束仍待验证。
