@@ -16,3 +16,9 @@ crate-type = ["staticlib", "lib"]
 [[bin]]
 name = "f5-target"
 path = "src/main.rs"
+
+[features]
+nd-probe = ["dep:nd-transport"]
+
+[dependencies]
+nd-transport = { path = "../nd-transport", default-features = false, optional = true }

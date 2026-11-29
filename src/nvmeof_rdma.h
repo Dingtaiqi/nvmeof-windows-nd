@@ -123,6 +123,9 @@ static inline const char* ndStr(HRESULT hr, char* buf, size_t n) {
 // ---------------------------------------------------------------------------
 //  Device: one adapter plus one registered region shared by every queue.
 // ---------------------------------------------------------------------------
+#ifdef F5_RUST_ND_PROBE
+extern "C" int f5_nd_registration_fits(void* adapter, size_t regionBytes);
+#endif
 struct Device {
     IND2Adapter*      adapter = nullptr;
     IND2MemoryRegion* mr = nullptr;
@@ -149,6 +152,9 @@ struct Device {
         // operation on it fail, which presents as "the peer's Receive was
         // cancelled" rather than as a registration error.  Report the ceiling
         // next to what we asked for so that failure mode is self-diagnosing.
+#ifdef F5_RUST_ND_PROBE
+        if (!f5_nd_registration_fits(adapter, regionBytes)) return false;
+#else
         {
             ND2_ADAPTER_INFO info = {};
             info.InfoVersion = ND_VERSION_2;
@@ -168,6 +174,7 @@ struct Device {
                 }
             }
         }
+#endif
         event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
         ov.hEvent = event;
         hr = adapter->CreateMemoryRegion(IID_IND2MemoryRegion, ovFile, (VOID**)&mr);

@@ -19,10 +19,10 @@
     .\tools_nd_bw.ps1 -Ops write -Sizes 1MB,8MB -Seconds 10
     .\tools_nd_bw.ps1 -Ops lat -Sizes 512
 
-  Server and client are the SAME machine's two RoCE ports (100.2 <-> 100.3), which
-  is how every other test in this repo runs.  Traffic does cross the cable; the
-  host's PCIe and memory system serve both directions, so this is a link+host
-  number, not a two-machine one.
+  This WinOF client accepts the destination address and selects its source.
+  On a dual-port workstation the selected route can use a single port.
+  Use tests/nd-transport/loopback.ps1 to bind both addresses and verify traffic
+  on both ports with the Windows RDMA performance counters.
 #>
 [CmdletBinding()]
 param(
@@ -37,6 +37,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Write-Host "WinOF selects the client source for destination $ServerIp. The legacy ClientIp hint ($ClientIp) does not bind a port."
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 function ConvertTo-Bytes([string]$s) {

@@ -15,3 +15,14 @@ pub mod namespace;
 mod namespace_io;
 pub mod protocol;
 pub mod transport;
+
+/// # Safety
+/// The F5 caller owns a live IND2Adapter until the registration check returns.
+#[cfg(feature = "nd-probe")]
+#[no_mangle]
+pub unsafe extern "C" fn f5_nd_registration_fits(
+    adapter: *mut std::ffi::c_void,
+    bytes: usize,
+) -> i32 {
+    i32::from(unsafe { nd_transport::registration_fits(adapter, bytes) })
+}

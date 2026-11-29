@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "f5-target"
 version = "0.1.0"
+dependencies = [
+ "nd-transport",
+]
+
+[[package]]
+name = "nd-transport"
+version = "0.1.0"

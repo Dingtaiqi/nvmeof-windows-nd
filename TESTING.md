@@ -2,6 +2,31 @@
 
 [Project overview](README.md) · [中文项目介绍](README.zh-CN.md) · [中文实测记录](#中文实测记录)
 
+## Rust NetworkDirect transport
+
+Build the tool from `rust/nd-transport` as described in the README. Run the same executable on each Windows endpoint. Replace the two addresses with NDv2 addresses reported by `probe`. Start the server first. Both commands below use the same transfer settings.
+
+```powershell
+$nd = '.\target\release\nd-transport.exe'
+& $nd probe --local 192.168.100.2 --require --json
+& $nd server --local 192.168.100.2 --port 57420 --mode throughput --size 65536 --depth 16 --warmup 32 --iterations 4096 --json
+# On the peer
+& $nd client --local 192.168.100.3 --peer 192.168.100.2 --port 57420 --mode throughput --size 65536 --depth 16 --warmup 32 --iterations 4096 --json
+```
+
+- **Inventory** includes IPv4 and IPv6 addresses, scoped link-local IPv6 addresses, every `ND2_ADAPTER_INFO` field, and prerequisite flags derived from those fields. Multiple addresses can refer to one adapter. The JSON status is `complete`, `empty`, `partial` or `error`. An empty inventory succeeds by default. `--require`, an unmatched explicit address, or a provider query failure produces a nonzero exit. `AdapterId` is hexadecimal text. Use a JSON reader that preserves unsigned 64-bit integers for exact comparisons of `MaxRegistrationSize` and `MaxWindowSize`. A driver’s advertised read limits and a successful operation are separate observations.
+- **Latency** uses `--mode latency --depth 1`. Each sample times one full request and a same-sized reply. The client reports nearest-rank p50 and p99 in nanoseconds. The responder validates the full request before replying.
+- **Throughput** reports client-to-server DATA bytes divided by elapsed time through acknowledgment. Each DATA message includes a 32-byte benchmark header. The receiver checks its sequence and payload and returns a 64-byte acknowledgment per window. The numerator excludes acknowledgments, warm-up and connection management. Divide bytes/s by 1,000,000,000 for GB/s or multiply by 8 first for Gb/s. Both benchmarks use registered memory buffers.
+- On a dual-port Windows host, run the following from the same crate directory. The script checks both bound addresses and endpoint results. Both ports must record bidirectional RDMA traffic and the forward byte counters must cover every measured DATA byte. A latency run also checks the return volume. Choose a fresh output directory for each run. Two separate computers can run the server and client commands individually.
+
+```powershell
+..\..\tests\nd-transport\loopback.ps1 -Program $nd -ServerAddress 192.168.100.2 -ClientAddress 192.168.100.3 -Port 57420 -Mode throughput -Size 65536 -Depth 16 -Iterations 4096 -Warmup 32 -OutputDirectory .\nd-run-01
+```
+
+To test failure handling, run `..\..\tests\nd-transport\recovery.ps1` with the same `-Program`, `-ServerAddress`, `-ClientAddress` and `-Port` and a fresh `-OutputDirectory`. It checks a listener timeout and a handshake mismatch. It then ends its own client after observing at least 8 MiB on the receiver and verifies a new transfer on the same port. To compare the Rust inventory with a separately compiled C SDK client, run `python ..\..\tests\nd-transport\check_sdk_abi.py --probe target\release\nd-transport.exe` from an x64 Visual Studio developer shell.
+
+微软的 USB4 NDv2 提供程序支持双边 Send/Receive。基准为注册内存做页对齐，使用二次幂深度的完成队列，并以零读额度协商连接。USB4 双机实测、单边 RDMA Read/Write 和 StorPort 磁盘性能各自需要对应的验证环境。[Microsoft USB4 provider](https://github.com/microsoft/windows-usb4-rdma) · [ConnectX-3 Pro hardware results](evidence/nd-transport-connectx3-2026-11-29.md)
+
 ## What has been verified
 
 | Connection under test | Observation | Report |

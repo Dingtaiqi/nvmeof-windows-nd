@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "nd-transport"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Windows NetworkDirect v2 adapter inspection and Send/Receive benchmarks"
+
+[[bin]]
+name = "nd-transport"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = ["dep:serde_json"]
+
+[dependencies]
+serde_json = { version = "1", optional = true }
