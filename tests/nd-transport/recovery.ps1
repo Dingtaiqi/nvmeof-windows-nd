@@ -55,9 +55,9 @@ try {
     $failures += Get-Failure 'mismatch-server' $server
     $failures += Get-Failure 'mismatch-client' $client
 
-    $server = Start-Peer 'drop-server' 'server' 1000000 5000
     $before = Get-ReceivedBytes
-    $client = Start-Peer 'drop-client' 'client' 1000000 5000
+    $server = Start-Peer 'drop-server' 'server' 1000000 15000
+    $client = Start-Peer 'drop-client' 'client' 1000000 15000
     $active = [Diagnostics.Stopwatch]::StartNew()
     do {
         $delta = (Get-ReceivedBytes) - $before
