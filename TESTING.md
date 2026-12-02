@@ -102,6 +102,8 @@ On December 2, 2026, the in-process provider exercised four 32-slot queues in bo
 
 Repeated discovery and I/O sessions on one physical listener now have an opt-in hardware regression. It checks queue use, payloads and the controller count after idle shutdown. [Session soak and recovery results / 长测与恢复结果](evidence/f5-stability-connectx3-2026-12-02.md)
 
+An independent gigabit Windows workstation also ran NVMe/TCP file verification against a Linux guest and served the Rust-backed F5 software peer to a Linux test initiator. [Cross-host paths, checks and hashes / 跨机传输与校验](evidence/f5-cross-host-gigabit-2026-12-02.md)
+
 ### Windows StorPort guest verification / Windows 内核测试
 
 On 2026-11-29 a Windows Server 2025 guest on PVE used the test-signed StorPort driver with the software NDK provider fixture. It connected to the standalone Rust peer through the guest's IPv4 loopback. The ordinary dynamic Rust build failed to start on the clean guest without the Visual C++ runtime, so the tested executable used a static MSVC runtime.
