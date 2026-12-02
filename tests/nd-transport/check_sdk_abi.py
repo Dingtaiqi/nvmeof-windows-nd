@@ -104,16 +104,19 @@ def check_live(sdk, directory, program):
 
 def check_f5(sdk, directory, library):
     cq = Path(__file__).resolve().parents[2] / "src/rdma_cq_selftest.cpp"
-    subprocess.run(["cl", "/nologo", "/W4", "/WX", "/O2", "/MT", "/std:c++17", "/EHsc",
-                    f"/I{sdk / 'include'}", str(cq), "/Fecq-test.exe", "/link",
-                    f"/LIBPATH:{sdk / 'lib/x64'}", "ndutil.lib", "ws2_32.lib"],
-                   cwd=directory, check=True)
-    subprocess.run([str(directory / "cq-test.exe")], cwd=directory, timeout=30, check=True)
+    rust_libs = [str(library), "bcrypt.lib", "advapi32.lib", "ws2_32.lib", "ntdll.lib",
+                 "userenv.lib", "synchronization.lib"]
+    for name, defines, libraries in [("cpp", [], []), ("rust", ["/DF5_RUST_FILE_BACKEND"], rust_libs)]:
+        exe = f"cq-{name}.exe"
+        subprocess.run(["cl", "/nologo", "/W4", "/WX", "/O2", "/MT", "/std:c++17", "/EHsc",
+                        *defines, f"/I{sdk / 'include'}", str(cq), f"/Fe{exe}", "/link",
+                        f"/LIBPATH:{sdk / 'lib/x64'}", "ndutil.lib", "ws2_32.lib", *libraries],
+                       cwd=directory, check=True)
+        subprocess.run([str(directory / exe)], cwd=directory, timeout=30, check=True)
     source = Path(__file__).with_name("f5_registration.c").resolve()
     subprocess.run(["cl", "/nologo", "/W4", "/WX", "/O2", "/MT", "/std:c11",
                     f"/I{sdk / 'include'}", str(source), "/Fef5-registration.exe", "/link",
-                    str(library), "bcrypt.lib", "advapi32.lib", "ws2_32.lib", "ntdll.lib",
-                    "userenv.lib", "synchronization.lib"], cwd=directory, check=True)
+                    *rust_libs], cwd=directory, check=True)
     log = subprocess.check_output([str(directory / "f5-registration.exe")], text=True, timeout=30)
     for diagnostic, count in [("MaxInboundReadLimit=3  MaxOutboundReadLimit=8", 2),
                               ("flags=0xA9", 2), ("MaxWindowSize (4096) < test window (4097)", 1),
@@ -126,7 +129,7 @@ def check_f5(sdk, directory, library):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", type=Path, help="Also compare the local inventory of this Rust CLI against the SDK")
-    parser.add_argument("--f5-lib", type=Path, help="Check the registration guard in an F5 Rust static library")
+    parser.add_argument("--f5-lib", type=Path, help="Check F5 Rust completion buffering and registration")
     options = parser.parse_args()
     sdk = Path(os.environ["NETWORKDIRECT_SDK"]).resolve(strict=True)
     with TemporaryDirectory() as temporary:

@@ -64,8 +64,14 @@ def check_discovery(sock):
     assert discovery.command(10, 0, 0x0f)[0] == 120000
 
 
-def check_bulk(io, image, size):
-    chunk = 65536
+def bulk_readback(io, size, chunk):
+    digest = hashlib.sha256()
+    for offset in range(0, size, chunk):
+        digest.update(io.command(2, 1, offset // 512, chunk // 512 - 1, read=chunk)[1])
+    return digest.digest()
+
+
+def check_bulk(io, image, size, chunk):
     source = hashlib.sha256()
     for offset in range(0, size, chunk):
         data = hashlib.shake_256(offset.to_bytes(8, "little")).digest(chunk)
@@ -76,11 +82,9 @@ def check_bulk(io, image, size):
     with image.open("rb") as backing:
         for data in iter(lambda: backing.read(1 << 20), b""):
             disk.update(data)
-    readback = hashlib.sha256()
-    for offset in range(0, size, chunk):
-        readback.update(io.command(2, 1, offset // 512, chunk // 512 - 1, read=chunk)[1])
-    assert source.digest() == disk.digest() == readback.digest()
+    assert source.digest() == disk.digest() == bulk_readback(io, size, chunk)
     print(f"PASS {size} bytes: input, flushed image and readback SHA-256 {source.hexdigest()}")
+    return source.digest()
 
 
 def exercise(exe, image, size, bulk=False):
@@ -146,7 +150,16 @@ def exercise(exe, image, size, bulk=False):
                         # Declared block count exceeds both the SGL and transfer limit.
                         io.command(2, 1, 0, 256, read=512, expected=4)
                     if bulk:
-                        check_bulk(io, image, size)
+                        chunk = 65536
+                        digest = check_bulk(io, image, size, chunk)
+            if bulk:
+                with socket.create_connection(("127.0.0.1", port), 3) as sock:
+                    admin = Queue(sock, 0, 0)
+                    admin.command(0x7f, 0, 0x14 << 32, 0x460001)
+                    admin.command(9, 0, 7)
+                    with socket.create_connection(("127.0.0.1", port), 3) as io_sock:
+                        assert bulk_readback(Queue(io_sock, 1, admin.id), size, chunk) == digest
+                print(f"PASS {size} bytes: fresh controller readback on the same target process")
             with socket.create_connection(("127.0.0.1", port), 3) as sock:
                 check_discovery(sock)
         finally:

@@ -81,7 +81,9 @@ The StorPort RAM fixture exercises NTFS and completion-error recovery in a test-
 
 ## Rust file target / Rust 文件目标端
 
-The standalone Windows Rust fixture uses one admin queue and one I/O queue over IPv4 loopback. It opens F5 images and preserves their namespace UUID. In the native F5 build selected by `-RustFileBackend`, Rust posts the target I/O receive ring, submits one-sided transfers, encodes NVMe completions and sends replies. C++ owns the registered memory, queue pairs and completion dispatcher. [Rust target queue](rust/f5-target/src/io_ring.rs)
+The standalone Windows Rust fixture uses one admin queue and one I/O queue over IPv4 loopback. It opens F5 images and preserves their namespace UUID. In the native F5 build selected by `-RustFileBackend`, Rust posts target I/O requests and sends NVMe replies. Both initiator and target use Rust to poll the NetworkDirect completion queue and retain out-of-order results. C++ still creates the registered region and queue pairs and dispatches completed commands. [Rust target queue](rust/f5-target/src/io_ring.rs) · [Completion handling](rust/f5-target/src/completions.rs)
+
+12 月 2 日，针对新版完成队列，两种构建用同一个 SDK 测试程序覆盖了乱序完成、取消、超时后的结果保留、暂存区满和队列复用。Windows 文件目标与 PVE 上的 Linux 测试客户端通过 `-simpeer` 软件传输完成四轮读写，每轮 64 MiB。前三轮在同一会话内刷盘并读回。第四轮刷盘后断开，在同一个 Windows 目标进程上重新建立管理和 I/O 队列，再读回整盘。四轮的源数据、Windows 镜像和 Linux 读回 SHA-256 均一致。物理 RDMA 的早期测试对应此前的构建。
 
 Run from the repository root on x64 Windows with Rust MSVC and the F5 build prerequisites. The two Python tests use temporary images. 以下命令在 x64 Windows 仓库根目录运行，两个 Python 测试只使用临时镜像。[F5 build prerequisites](README.md#build-the-windows-drivers)
 

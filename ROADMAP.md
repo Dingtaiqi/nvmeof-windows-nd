@@ -1,6 +1,6 @@
 # Windows NVMe-oF 开发路线
 
-更新于 2026-12-02。F5 可选构建已用 Rust 提交目标端 I/O 队列操作。同机物理双口已验证四队列并发、文件读写和传输中断后重新建连。下一步迁移注册缓冲区与队列的创建和释放，并补测不同完成顺序。另一条工作线是让 Windows 原生 StorPort 驱动通过物理 RDMA 网卡挂载 Linux 导出的盘。[当前支持范围](README.zh-CN.md) · [历次测试记录](TESTING.md) · [2026 年 10 月路线图存档](https://github.com/Dingtaiqi/nvmeof-windows-nd/blob/7fd32c67e186273ff3e29cafe30ed8bf055e7839/ROADMAP.md)
+更新于 2026-12-02。F5 可选构建已用 Rust 提交目标端 I/O 操作，并为发起端和目标端处理完成队列的轮询、乱序和超时。新版已通过 SDK 对照和 Windows 与 Linux 的跨机软件传输回归。下一步迁移注册内存与队列的创建和释放，并在物理双口上复测新版。Windows 原生 StorPort 驱动通过物理 RDMA 网卡挂载独立 Linux 主机导出的盘，仍待双端硬件验收。[当前支持范围](README.zh-CN.md) · [历次测试记录](TESTING.md) · [2026 年 10 月路线图存档](https://github.com/Dingtaiqi/nvmeof-windows-nd/blob/7fd32c67e186273ff3e29cafe30ed8bf055e7839/ROADMAP.md)
 
 ## 已验收的起点
 

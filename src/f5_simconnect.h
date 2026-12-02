@@ -41,7 +41,7 @@ public:
     Endpoint* peer = nullptr;
     std::function<bool()> dispatch;
     bool idle() const {
-        return results.empty() && queue.readyNext == queue.readyCount && queue.stashCount == 0;
+        return results.empty() && queue.completionsEmpty();
     }
 
     STDMETHODIMP QueryInterface(REFIID, void** out) override { *out = nullptr; return E_NOINTERFACE; }

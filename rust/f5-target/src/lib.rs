@@ -11,6 +11,8 @@
 #[cfg(not(windows))]
 compile_error!("f5-target is Windows-only: namespace identity uses Windows file IDs and CNG");
 
+#[cfg(feature = "nd-probe")]
+mod completions;
 pub mod file_backend;
 #[cfg(feature = "nd-probe")]
 mod io_ring;

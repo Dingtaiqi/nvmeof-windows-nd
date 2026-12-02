@@ -76,7 +76,7 @@ bool checkMixedConsumption() {
     for (uintptr_t id = 5; id <= 10; ++id) {
         if (!q.poll(&r, id >= 9) || !matches(r, cq, id)) return false;
     }
-    return cq.calls == 2 && q.stashCount == 0 && !q.poll(&r, true);
+    return cq.calls == 2 && q.completionsEmpty() && !q.poll(&r, true);
 }
 
 bool checkQueueReuse() {
@@ -107,12 +107,24 @@ bool checkFullStash() {
     return !q.poll(&r);
 }
 
+bool checkTimeoutPreservesResults() {
+    CompletionQueue cq(3);
+    Queue q;
+    q.cq = &cq;
+    ND2_RESULT r{};
+    if (q.reap(reinterpret_cast<void*>(9), nullptr, 0) != ND_TIMEOUT || q.completionsEmpty()) return false;
+    if (q.reap(reinterpret_cast<void*>(2), nullptr, 0) != ND_SUCCESS) return false;
+    if (!q.poll(&r) || !matches(r, cq, 1)) return false;
+    return q.reap(nullptr, &r, 0) == ND_CANCELED && matches(r, cq, 3) && q.completionsEmpty();
+}
+
 } // namespace
 
 int main() {
     ULONG single = 0, batched = 0;
     if (!checkBurst(false, single) || !checkBurst(true, batched) ||
-        single != 64 || batched != 8 || !checkMixedConsumption() || !checkQueueReuse() || !checkFullStash()) {
+        single != 64 || batched != 8 || !checkMixedConsumption() || !checkQueueReuse() ||
+        !checkFullStash() || !checkTimeoutPreservesResults()) {
         fprintf(stderr, "RDMA completion buffering self-test failed\n");
         return 1;
     }

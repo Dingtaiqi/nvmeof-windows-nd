@@ -6,7 +6,10 @@ pub mod discovery;
 #[cfg(feature = "cli")]
 pub mod endpoint;
 mod ffi;
-pub use ffi::{IND2QueuePair, ND2_SGE, ND_INVALID_PARAMETER, ND_PENDING, ND_SUCCESS, ND_TIMEOUT};
+pub use ffi::{
+    IND2CompletionQueue, IND2QueuePair, ND2_RESULT, ND2_SGE, ND_INSUFFICIENT_RESOURCES,
+    ND_INVALID_PARAMETER, ND_PENDING, ND_SUCCESS, ND_TIMEOUT, ND_UNSUCCESSFUL,
+};
 #[cfg(feature = "cli")]
 pub mod report;
 

@@ -49,6 +49,9 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef F5_RUST_FILE_BACKEND
+#include <memory>
+#endif
 
 // The wire definitions (status codes, the Connect private-data layout, the SGL
 // helpers) are what makes acceptChecked() below able to validate a connection the
@@ -204,6 +207,16 @@ struct Device {
 // ---------------------------------------------------------------------------
 //  Queue: one QP with its own completion queue and its own connection.
 // ---------------------------------------------------------------------------
+#ifdef F5_RUST_FILE_BACKEND
+struct F5Completions;
+extern "C" F5Completions* f5_cq_new(uint32_t depth);
+extern "C" void f5_cq_free(F5Completions*);
+extern "C" void f5_cq_clear(F5Completions*);
+extern "C" uint8_t f5_cq_empty(const F5Completions*);
+extern "C" uint8_t f5_cq_poll(F5Completions*, IND2CompletionQueue*, ND2_RESULT*, uint8_t batch);
+extern "C" HRESULT f5_cq_reap(F5Completions*, IND2CompletionQueue*, void* expect, ND2_RESULT*, DWORD ms);
+#endif
+
 struct Queue {
     Device*              dev = nullptr;
     IND2CompletionQueue* cq = nullptr;
@@ -214,10 +227,17 @@ struct Queue {
     uint16_t             qid = 0;
     uint64_t             posted = 0;    // commands sent/received on this queue
 
+    static constexpr size_t kStashSlots = kCqDepth;
+#ifdef F5_RUST_FILE_BACKEND
+    std::unique_ptr<F5Completions, decltype(&f5_cq_free)> completions{f5_cq_new(kCqDepth), f5_cq_free};
+    bool completionsEmpty() const { return f5_cq_empty(completions.get()) != 0; }
+#else
     static constexpr ULONG kCompletionBatch = 8;
     ND2_RESULT           ready[kCompletionBatch] = {};
     ULONG                readyNext = 0;
     ULONG                readyCount = 0;
+    bool completionsEmpty() const { return readyNext == readyCount && stashCount == 0; }
+#endif
 
     bool create(Device* d, uint16_t queueId) {
         dev = d; qid = queueId;
@@ -241,8 +261,12 @@ struct Queue {
         if (conn) { conn->Disconnect(&ov); waitOverlapped(conn, 1500); }
         if (qp) { qp->Release(); qp = nullptr; }
         if (cq) { cq->Release(); cq = nullptr; }
+#ifdef F5_RUST_FILE_BACKEND
+        f5_cq_clear(completions.get());
+#else
         readyNext = readyCount = 0;
         stashCount = 0;
+#endif
         if (conn) { conn->Release(); conn = nullptr; }
         if (event) { CloseHandle(event); event = nullptr; }
     }
@@ -334,6 +358,14 @@ struct Queue {
         }
     }
 
+#ifdef F5_RUST_FILE_BACKEND
+    HRESULT reap(void* expect, ND2_RESULT* out, DWORD ms) {
+        return f5_cq_reap(completions.get(), cq, expect, out, ms);
+    }
+    bool poll(ND2_RESULT* out, bool batch = false) {
+        return f5_cq_poll(completions.get(), cq, out, batch) != 0;
+    }
+#else
     // ---- completions that did not match the context a caller asked for ----
     //
     // They are STASHED here, not dropped, and this is a fix rather than a tidy-up.  reap() used to
@@ -343,7 +375,6 @@ struct Queue {
     // arrives first it was consumed and discarded by the first reap and the second waited forever.
     // Against a Linux nvmet target that is exactly the observed shape - the FIRST admin command
     // passes and every later one times out. Both target and initiator poll these saved CQEs.
-    static const size_t kStashSlots = kCqDepth;
     ND2_RESULT stash[kStashSlots] = {};
     size_t     stashCount = 0;
     unsigned   stashHits  = 0;      // how often an out-of-order completion was saved rather than lost
@@ -410,6 +441,7 @@ private:
         return true;
     }
 public:
+#endif
 
     // One non-blocking check on an outstanding overlapped request.  Returns
     // ND_PENDING while it is still outstanding.
