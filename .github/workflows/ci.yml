@@ -200,7 +200,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & .\src\f5_interop.exe -simconnect
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tests/ndk/test_windows_peer.py src/f5_interop.exe
+          python tests/ndk/test_windows_peer.py src/f5_interop.exe --bulk
 
       - name: Rust NetworkDirect adapter and transport
         shell: pwsh
@@ -226,6 +226,8 @@ jobs:
           if ($report.schema_version -ne 1 -or $report.status -notin 'complete','empty') { throw 'Invalid NDv2 inventory' }
           & ..\..\src\run_f5.ps1 -BuildOnly -RustFileBackend -NetworkDirectSdk $env:NETWORKDIRECT_SDK
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ..\..\src\f5_interop_rust_file.exe -simconnect
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:ND_NDUTIL_INC = Join-Path $env:NETWORKDIRECT_SDK 'include'
           $env:ND_NDUTIL_LIB = Join-Path $env:NETWORKDIRECT_SDK 'lib/x64'
           foreach ($milestone in 'f3','f4','f6','f7') {
@@ -238,7 +240,7 @@ jobs:
           $vsdev = Join-Path $env:ND_VS_DIR 'Common7\Tools\VsDevCmd.bat'
           & cmd.exe /d /c "call `"$vsdev`" -arch=x64 -no_logo >nul && python ..\..\tests\nd-transport\check_sdk_abi.py --probe target\release\nd-transport.exe --f5-lib ..\f5-target\target\x86_64-pc-windows-msvc\release\f5_target.lib"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python ..\..\tests\ndk\test_windows_peer.py ..\..\src\f5_interop_rust_file.exe
+          python ..\..\tests\ndk\test_windows_peer.py ..\..\src\f5_interop_rust_file.exe --bulk
 
       # Run a suite, print everything it said, and on failure turn the tail of the
       # output into annotations - see the header for why annotations and not just the

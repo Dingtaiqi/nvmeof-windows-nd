@@ -5,14 +5,14 @@
 //! Transcribed from the NetworkDirect SDK 2.0.1 headers `ndspi.h`,
 //! `ndsupport.h`, `nddef.h`, and `ndstatus.h`. This is deliberately a raw ABI
 //! surface: `repr(C)` objects and vtables in SDK slot order, exact IIDs and
-//! status values, and only the Win32 entry points a Send/Receive bench and an
-//! adapter probe need. There are no safe wrappers; every call is unsafe and
+//! status values, and the entry points used by the F5 queues, Send/Receive
+//! benchmark and adapter probe. There are no safe wrappers; every call is unsafe and
 //! takes the interface pointer explicitly.
 //!
 //! Native link inputs are the SDK's `ndutil.lib` (the `Nd*` helpers), plus
 //! `ws2_32` and `advapi32` (the helper library performs registry lookups).
 //! The CLI build script selects the installed SDK. The library-only F5 path
-//! borrows an existing COM adapter and needs no SDK helper library.
+//! borrows existing COM interfaces and needs no SDK helper library.
 //!
 //! Object pointers obtained from `NdOpenAdapter` / `Create*` are raw interface
 //! pointers whose first word is a pointer to the matching `*Vtbl` struct, so
@@ -603,10 +603,21 @@ pub struct IND2QueuePairVtbl {
     // 7
     pub Invalidate: *const c_void,
     // 8
-    pub Read: *const c_void,
+    pub Read: NdTransfer,
     // 9
-    pub Write: *const c_void,
+    pub Write: NdTransfer,
 }
+
+/// Both one-sided IND2QueuePair methods take the remote VA and provider token.
+pub type NdTransfer = unsafe extern "system" fn(
+    this: *mut c_void,
+    request_context: *mut c_void,
+    sge: *const ND2_SGE,
+    n_sge: ULONG,
+    remote_address: UINT64,
+    remote_token: UINT32,
+    flags: ULONG,
+) -> HRESULT;
 
 /// `IND2Listener`: `IND2Overlapped` (0-4) then the four listener slots.
 #[repr(C)]

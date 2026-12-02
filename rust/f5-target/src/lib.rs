@@ -4,13 +4,18 @@
 //! `protocol` owns command semantics, controller state and the namespace file.
 //! `transport` owns framing, the CM hello and the socket.  Nothing in `protocol`
 //! knows that a socket exists.
+//! With `nd-probe`, the native F5 binary also links the target I/O ring ABI.
 
 // The namespace identity is built from Windows file IDs and hashed with CNG;
 // there is no portable fallback, by design.
 #[cfg(not(windows))]
 compile_error!("f5-target is Windows-only: namespace identity uses Windows file IDs and CNG");
 
+#[cfg(feature = "nd-probe")]
+mod completions;
 pub mod file_backend;
+#[cfg(feature = "nd-probe")]
+mod io_ring;
 pub mod namespace;
 mod namespace_io;
 pub mod protocol;

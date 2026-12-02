@@ -12,7 +12,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 
-from test_windows_peer import Queue
+from test_windows_peer import Queue, check_discovery
 
 LBA = (1 << 32) + 2048
 IMAGE_SIZE = (LBA + 4096) * 512
@@ -134,6 +134,10 @@ def exercise(exe, first, other, reference, idle):
 
     with peer(exe, other) as port, connect(port) as sock:
         assert namespace_uuid(Queue(sock, 0, 0)) != original_uuid
+
+    with peer(exe, first) as port, connect(port) as sock:
+        check_discovery(sock)
+        print("PASS discovery feature scope, change notification mask and keep-alive timer")
 
     if reference:
         with peer(reference, first) as port, connect(port) as sock:

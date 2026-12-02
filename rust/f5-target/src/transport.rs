@@ -259,11 +259,8 @@ fn run_session(
             continue;
         }
 
-        let mut completion = [0u8; 16];
-        completion[0..8].copy_from_slice(&reply.result.to_le_bytes());
-        completion[12..14].copy_from_slice(&capsule[2..4]);
-        completion[14..16].copy_from_slice(&reply.status.encode().to_le_bytes());
-        stream.write_all(&completion)?;
+        let cid = u16::from_le_bytes([capsule[2], capsule[3]]);
+        stream.write_all(&reply.status.completion(cid, reply.result))?;
         // A failed command has no data phase; a successful data-in command
         // returns exactly the SGL length the host offered.
         if reply.status.ok() && direction == Direction::ToHost {

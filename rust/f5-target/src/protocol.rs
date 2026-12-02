@@ -105,6 +105,14 @@ impl Status {
             | 1
             | (if self.dnr { 0x8000 } else { 0 })
     }
+
+    pub(crate) fn completion(self, cid: u16, result: u64) -> [u8; 16] {
+        let mut cqe = [0; 16];
+        cqe[..8].copy_from_slice(&result.to_le_bytes());
+        cqe[12..14].copy_from_slice(&cid.to_le_bytes());
+        cqe[14..].copy_from_slice(&self.encode().to_le_bytes());
+        cqe
+    }
 }
 
 /// Whether a command moves data, and in which direction.  The transport uses
@@ -469,8 +477,11 @@ impl Controller {
     fn features(&mut self, is_set: bool, cap: &[u8; 64], sgl_len: usize) -> Reply {
         let fid = rd32(cap, 40) as u8;
         let cdw11 = rd32(cap, 44);
-        if !is_set && sgl_len != 0 {
+        if (!is_set || self.discovery) && sgl_len != 0 {
             return Reply::err(Status::generic(SC_SGL_INVALID_DATA).dnr());
+        }
+        if self.discovery && !matches!(fid, FID_KATO | FID_ASYNC_EVENT) {
+            return Reply::err(Status::generic(SC_INVALID_FIELD).dnr());
         }
         match fid {
             FID_NUM_QUEUES => {
@@ -495,6 +506,10 @@ impl Controller {
             FID_VWC => Reply::err(Status::generic(SC_INVALID_FIELD).dnr()),
             FID_ASYNC_EVENT => {
                 if is_set {
+                    const DISCOVERY_CHANGE: u32 = 1 << 31;
+                    if self.discovery && cdw11 & !DISCOVERY_CHANGE != 0 {
+                        return Reply::err(Status::generic(SC_INVALID_FIELD).dnr());
+                    }
                     self.aen_mask = cdw11;
                 }
                 Reply::result(u64::from(self.aen_mask))

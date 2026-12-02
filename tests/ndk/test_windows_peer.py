@@ -3,6 +3,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import argparse
+import hashlib
 import socket
 import struct
 import subprocess
@@ -20,7 +21,7 @@ def receive(sock, n):
 
 
 class Queue:
-    def __init__(self, sock, qid, controller):
+    def __init__(self, sock, qid, controller, subsystem=b"nqn.2024-01.local.rdma:windows-nd"):
         self.sock = sock
         self.cid = 0
         sock.settimeout(8)
@@ -29,13 +30,12 @@ class Queue:
         connect = bytearray(1024)
         connect[:16] = bytes(range(1, 17))
         struct.pack_into("<H", connect, 16, controller if qid else 0xffff)
-        subsystem = b"nqn.2024-01.local.rdma:windows-nd"
         host = b"nqn.2026-11.test:peer"
         connect[256:256+len(subsystem)] = subsystem
         connect[512:512+len(host)] = host
         self.id = self.command(0x7f, 1, (qid << 16) | (15 << 32), 0 if qid else 120000, data=connect)[0] & 0xffff
 
-    def command(self, opcode, nsid, dw10=0, dw12=0, data=b"", read=0, expected=0):
+    def command(self, opcode, nsid, dw10=0, dw12=0, data=b"", read=0, expected=0, dnr=None):
         self.cid += 1
         sqe = bytearray(64)
         struct.pack_into("<BBHI", sqe, 0, opcode, 0x40, self.cid, nsid)
@@ -46,10 +46,48 @@ class Queue:
         self.sock.sendall(sqe + data)
         result, _, _, cid, status = struct.unpack("<Q4H", receive(self.sock, 16))
         assert cid == self.cid and ((status >> 1) & 0x7ff) == expected, (hex(opcode), cid, hex(status))
+        if dnr is not None:
+            assert bool(status & 0x8000) == dnr, (hex(opcode), cid, hex(status))
         return result, receive(self.sock, read) if not expected else b""
 
 
-def exercise(exe, image, size):
+def check_discovery(sock):
+    discovery = Queue(sock, 0, 0, b"nqn.2014-08.org.nvmexpress.discovery")
+    discovery.command(0x7f, 0, 0x14 << 32, 0x460001)
+    for operation in (9, 10):  # Set Features and Get Features
+        for feature in (6, 7):
+            discovery.command(operation, 0, feature, expected=2, dnr=True)
+    change_mask = 1 << 31
+    assert discovery.command(9, 0, 0x0b | (change_mask << 32))[0] == change_mask
+    discovery.command(9, 0, 0x0b | (1 << 32), expected=2, dnr=True)
+    assert discovery.command(10, 0, 0x0b)[0] == change_mask
+    assert discovery.command(10, 0, 0x0f)[0] == 120000
+
+
+def bulk_readback(io, size, chunk):
+    digest = hashlib.sha256()
+    for offset in range(0, size, chunk):
+        digest.update(io.command(2, 1, offset // 512, chunk // 512 - 1, read=chunk)[1])
+    return digest.digest()
+
+
+def check_bulk(io, image, size, chunk):
+    source = hashlib.sha256()
+    for offset in range(0, size, chunk):
+        data = hashlib.shake_256(offset.to_bytes(8, "little")).digest(chunk)
+        source.update(data)
+        io.command(1, 1, offset // 512, chunk // 512 - 1, data=data)
+    io.command(0, 1)
+    disk = hashlib.sha256()
+    with image.open("rb") as backing:
+        for data in iter(lambda: backing.read(1 << 20), b""):
+            disk.update(data)
+    assert source.digest() == disk.digest() == bulk_readback(io, size, chunk)
+    print(f"PASS {size} bytes: input, flushed image and readback SHA-256 {source.hexdigest()}")
+    return source.digest()
+
+
+def exercise(exe, image, size, bulk=False):
     with image.open("xb") as f:
         f.truncate(size)
     with socket.socket() as probe:
@@ -111,6 +149,19 @@ def exercise(exe, image, size):
                     if size > 48*1024**2:
                         # Declared block count exceeds both the SGL and transfer limit.
                         io.command(2, 1, 0, 256, read=512, expected=4)
+                    if bulk:
+                        chunk = 65536
+                        digest = check_bulk(io, image, size, chunk)
+            if bulk:
+                with socket.create_connection(("127.0.0.1", port), 3) as sock:
+                    admin = Queue(sock, 0, 0)
+                    admin.command(0x7f, 0, 0x14 << 32, 0x460001)
+                    admin.command(9, 0, 7)
+                    with socket.create_connection(("127.0.0.1", port), 3) as io_sock:
+                        assert bulk_readback(Queue(io_sock, 1, admin.id), size, chunk) == digest
+                print(f"PASS {size} bytes: fresh controller readback on the same target process")
+            with socket.create_connection(("127.0.0.1", port), 3) as sock:
+                check_discovery(sock)
         finally:
             p.terminate()
             p.wait(timeout=5)
@@ -120,7 +171,11 @@ def exercise(exe, image, size):
 if __name__ == "__main__":
     args = argparse.ArgumentParser()
     args.add_argument("f5_interop", type=Path)
-    exe = args.parse_args().f5_interop.resolve(strict=True)
+    args.add_argument("--bulk", action="store_true", help="Also write and verify a full 128 MiB image")
+    options = args.parse_args()
+    exe = options.f5_interop.resolve(strict=True)
     with TemporaryDirectory() as tmp:
         for size in (2*1024**2, 64*1024**2):
             exercise(exe, Path(tmp) / f"{size}.img", size)
+        if options.bulk:
+            exercise(exe, Path(tmp) / "bulk.img", 128 * 1024**2, bulk=True)
