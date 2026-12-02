@@ -21,7 +21,7 @@ def receive(sock, n):
 
 
 class Queue:
-    def __init__(self, sock, qid, controller):
+    def __init__(self, sock, qid, controller, subsystem=b"nqn.2024-01.local.rdma:windows-nd"):
         self.sock = sock
         self.cid = 0
         sock.settimeout(8)
@@ -30,13 +30,12 @@ class Queue:
         connect = bytearray(1024)
         connect[:16] = bytes(range(1, 17))
         struct.pack_into("<H", connect, 16, controller if qid else 0xffff)
-        subsystem = b"nqn.2024-01.local.rdma:windows-nd"
         host = b"nqn.2026-11.test:peer"
         connect[256:256+len(subsystem)] = subsystem
         connect[512:512+len(host)] = host
         self.id = self.command(0x7f, 1, (qid << 16) | (15 << 32), 0 if qid else 120000, data=connect)[0] & 0xffff
 
-    def command(self, opcode, nsid, dw10=0, dw12=0, data=b"", read=0, expected=0):
+    def command(self, opcode, nsid, dw10=0, dw12=0, data=b"", read=0, expected=0, dnr=None):
         self.cid += 1
         sqe = bytearray(64)
         struct.pack_into("<BBHI", sqe, 0, opcode, 0x40, self.cid, nsid)
@@ -47,7 +46,22 @@ class Queue:
         self.sock.sendall(sqe + data)
         result, _, _, cid, status = struct.unpack("<Q4H", receive(self.sock, 16))
         assert cid == self.cid and ((status >> 1) & 0x7ff) == expected, (hex(opcode), cid, hex(status))
+        if dnr is not None:
+            assert bool(status & 0x8000) == dnr, (hex(opcode), cid, hex(status))
         return result, receive(self.sock, read) if not expected else b""
+
+
+def check_discovery(sock):
+    discovery = Queue(sock, 0, 0, b"nqn.2014-08.org.nvmexpress.discovery")
+    discovery.command(0x7f, 0, 0x14 << 32, 0x460001)
+    for operation in (9, 10):  # Set Features and Get Features
+        for feature in (6, 7):
+            discovery.command(operation, 0, feature, expected=2, dnr=True)
+    change_mask = 1 << 31
+    assert discovery.command(9, 0, 0x0b | (change_mask << 32))[0] == change_mask
+    discovery.command(9, 0, 0x0b | (1 << 32), expected=2, dnr=True)
+    assert discovery.command(10, 0, 0x0b)[0] == change_mask
+    assert discovery.command(10, 0, 0x0f)[0] == 120000
 
 
 def check_bulk(io, image, size):
@@ -133,6 +147,8 @@ def exercise(exe, image, size, bulk=False):
                         io.command(2, 1, 0, 256, read=512, expected=4)
                     if bulk:
                         check_bulk(io, image, size)
+            with socket.create_connection(("127.0.0.1", port), 3) as sock:
+                check_discovery(sock)
         finally:
             p.terminate()
             p.wait(timeout=5)

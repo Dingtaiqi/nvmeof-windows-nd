@@ -1824,13 +1824,9 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
     //   * 0x04 -> Invalid Field | DNR; nvmet's switch has `#if 0 case NVME_FEAT_TEMP_THRESH`
     //   * 0x07 and 0x0f -> SUCCESS (Number of Queues and Keep Alive Timeout)
     //
-    // ON A DISCOVERY CONTROLLER THE EXPECTATION FLIPS, and getting that wrong is a
-    // mistake this project has now made three times (DESIGN 8.50(4), then the log pages,
-    // then here): a discovery controller has no write cache, no namespaces and no
-    // event mask, so nvmet refuses all four.  The discovery session against Linux
-    // reported three FAILs on a perfectly good peer because of it - the checks below
-    // run against a controller that is not an I/O controller, and a failing check
-    // that cannot pass is worse than no check: it makes a correct peer look broken.
+    // Linux nvmet has a separate feature dispatcher for discovery controllers.
+    // KATO and discovery-change notifications are supported there. Volatile Write
+    // Cache and Number of Queues belong to an I/O controller and must be refused.
     {
         auto getFeature = [&](uint8_t fid, Completion* out) -> bool {
             fabricHeader(cap, NVMEOF_OPC_GET_FEATURES, ++cid, 0);
@@ -1854,17 +1850,28 @@ static int runInitiator(const char* serverIp, uint16_t port, const char* localIp
                (fc.status & NVMEOF_STATUS_DNR) != 0, dv);
 
         if (discover) {
-            // Measure, do not assume: assert the refusal, which is what nvmet does.
-            bool r1 = getFeature(NVMEOF_FID_VWC, &fc);
-            bool refused1 = r1 && !statusOk(fc.status);
-            bool r2 = getFeature(NVMEOF_FID_NUM_QUEUES, &fc);
-            bool refused2 = r2 && !statusOk(fc.status);
-            sprintf_s(dv, "sc=0x%02X / sc=0x%02X", nvmeof_status_sc(fc.status),
-                      nvmeof_status_sc(fc.status));
+            auto invalidField = [](const Completion& reply) {
+                return nvmeof_status_sct(reply.status) == NVMEOF_SCT_GENERIC &&
+                       nvmeof_status_sc(reply.status) == NVMEOF_SC_INVALID_FIELD &&
+                       (reply.status & NVMEOF_STATUS_DNR) != 0;
+            };
+            Completion vwc = {}, queues = {};
+            bool refused1 = getFeature(NVMEOF_FID_VWC, &vwc) && invalidField(vwc);
+            bool refused2 = getFeature(NVMEOF_FID_NUM_QUEUES, &queues) && invalidField(queues);
+            sprintf_s(dv, "VWC=0x%04X queues=0x%04X", vwc.status, queues.status);
             Report("a discovery controller refuses the I/O-controller features "
                    "(0x06, 0x07) - as nvmet", refused1 && refused2, dv);
-            printf("    (the Async Event Configuration round trip is skipped: 0x0b is "
-                   "one of the features a discovery controller refuses)\n");
+            fabricHeader(cap, NVMEOF_OPC_SET_FEATURES, ++cid, 0);
+            nvmeof_wr32(cap + 40, NVMEOF_FID_NUM_QUEUES);
+            Report("discovery cannot grant an I/O queue",
+                   submitCommand(admin, dev, cap, &fc, kWaitMs) && invalidField(fc), nullptr);
+            fabricHeader(cap, NVMEOF_OPC_SET_FEATURES, ++cid, 0);
+            nvmeof_wr32(cap + 40, NVMEOF_FID_ASYNC_EVENT);
+            nvmeof_wr32(cap + 44, NVMEOF_OAES_DISC_CHANGE);
+            bool setMask = submitCommand(admin, dev, cap, &fc, kWaitMs) && statusOk(fc.status);
+            bool readMask = getFeature(NVMEOF_FID_ASYNC_EVENT, &fc) && statusOk(fc.status) &&
+                            fc.result == NVMEOF_OAES_DISC_CHANGE;
+            Report("discovery change notification mask round-trips", setMask && readMask, nullptr);
         } else {
         bool ok1 = getFeature(NVMEOF_FID_VWC, &fc) && statusOk(fc.status);
         sprintf_s(dv, "result=%llu (nvmet answers the constant 1)",
@@ -3328,7 +3335,7 @@ static bool targetAdmin(Queue& q, Device& d, F5State& st, int slot) {
         bool isSet = (opcode == NVMEOF_OPC_SET_FEATURES);
         uint8_t  fid = (uint8_t)(nvmeof_rd32(cap + 40) & 0xff);
         uint32_t cdw11 = nvmeof_rd32(cap + 44);
-        if (!isSet && sgl.len != 0) {
+        if ((!isSet || st.discovery) && sgl.len != 0) {
             // A Get Features capsule that carries a data buffer.  nvmet refuses every
             // one of them with "Data SGL Length Invalid", whatever the fid, and that was
             // measured over eight rows - including fids it implements and answers in the
@@ -3344,6 +3351,9 @@ static bool targetAdmin(Queue& q, Device& d, F5State& st, int slot) {
                    fid, sgl.len);
             sct = NVMEOF_SCT_GENERIC;
             sc  = NVMEOF_SC_SGL_INVALID_DATA;
+            dnr = true;
+        } else if (st.discovery && fid != NVMEOF_FID_KATO && fid != NVMEOF_FID_ASYNC_EVENT) {
+            sc = NVMEOF_SC_INVALID_FIELD;
             dnr = true;
         } else switch (fid) {
         case NVMEOF_FID_NUM_QUEUES:
@@ -3398,6 +3408,11 @@ static bool targetAdmin(Queue& q, Device& d, F5State& st, int slot) {
             // the same value from the Set as well as from a later Get
             // (`WRITE_ONCE(aen_enabled, val32); nvmet_set_result(req, val32);`), so a
             // host that sets it and reads it back sees what it wrote.
+            if (isSet && st.discovery && (cdw11 & ~NVMEOF_OAES_DISC_CHANGE)) {
+                sc = NVMEOF_SC_INVALID_FIELD;
+                dnr = true;
+                break;
+            }
             if (isSet) st.aenMask = cdw11;
             result = st.aenMask;
             printf("  [admin] %s Async Event Configuration -> 0x%08X\n",
@@ -4224,7 +4239,6 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
     int ctrlIndex = 0;
     for (;;) {
         if (maxControllers != 0 && ctrlIndex >= maxControllers) break;
-        ctrlIndex++;
 
         Queue admin;
         if (!admin.create(&dev, 0)) return 1;
@@ -4266,7 +4280,7 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
             break;
         }
         if (!ndOk(hr)) {
-            if (ctrlIndex == 1) {
+            if (ctrlIndex == 0) {
                 // THE HRESULT, ALWAYS.  This line used to say only "admin connection
                 // request failed", and that sentence cannot distinguish the two cases that
                 // need completely different investigations: a WAIT that timed out (the host
@@ -4297,9 +4311,10 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
             // then sits in `nvme reset` until its own Ctrl Loss Timeout (600 s) - the
             // admin battery spent ten minutes there before this parameter existed.
             printf("  no further connection within %u s; %d controller(s) served\n",
-                   (unsigned)(g_reconnectWaitMs / 1000), ctrlIndex - 1);
+                   (unsigned)(g_reconnectWaitMs / 1000), ctrlIndex);
             break;
         }
+        ++ctrlIndex;
 
         // The private data is validated exactly as nvmet validates it, so this target
         // cannot be more forgiving than the world and hide a host-side bug.
