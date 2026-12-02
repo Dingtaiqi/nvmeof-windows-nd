@@ -208,24 +208,9 @@ static int g_failures = 0;
 static const char* g_targetAuthKey = nullptr;
 static const char* g_targetCtrlKey = nullptr;
 static uint8_t     g_targetDhGroup = nvmeof_auth::DHGROUP_2048;
-// How long a target keeps its listener open for the NEXT controller after one goes
-// away.  20 s is the value every existing suite was written against (F7 asserts that
-// a target whose host disappears exits on its own); a real controller reset needs
-// longer, so the interop battery raises it with -reconnectwait.
-// 5 s, NOT 20 s - and the difference is not a tuning choice, it is a bug that cost most of
-// an afternoon.  This is how long a -target keeps LISTENING for the next controller once
-// the host has gone.  Every self-test suite waits 15-20 s for the target to exit and then
-// calls Kill(); with a 20 s default that race is lost every time, and force-killing a
-// process that owns an RDMA-CM listener leaves that CM state unusable - the NEXT suite's
-// connection is refused, with zero failed assertions to explain it (the client never got
-// far enough to assert anything) and nothing in the process list or netstat to look at.
-// The symptom appeared as "the RDMA suites fail when run back to back and pass on their
-// own", and it survived a reboot because each run recreates it.
-//
-// So the target must give up BEFORE the suite gives up on it.  The interop battery is the
-// case that genuinely needs a long wait (a controller reset reconnects on the kernel's own
-// schedule) and it already raises this with -reconnectwait, which is why lowering the
-// default is safe rather than a behaviour change for real hosts.
+// A new initiator opens the adapter and registers memory before it can connect.
+// After a controller departs, exit before legacy harnesses force-kill the listener.
+static uint32_t    g_firstConnectWaitMs = 15000;
 static uint32_t    g_reconnectWaitMs = 5000;
 
 // The status file's globals live up here with the other options, not next to writeStatus:
@@ -4264,15 +4249,21 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
         printf("[listener armed] %s:%u is accepting connections\n", ipStr, ntohs(local.sin_port));
         fflush(stdout);
     }
-        if (hr == ND_PENDING) hr = admin.waitOverlapped(listener, (DWORD)g_reconnectWaitMs);
+        DWORD waitMs = ctrlIndex == 0 ? g_firstConnectWaitMs : g_reconnectWaitMs;
+        if (g_runForSec > 0) {
+            ULONGLONG elapsed = GetTickCount64() - g_startTick;
+            ULONGLONG limit = (ULONGLONG)g_runForSec * 1000;
+            ULONGLONG remaining = elapsed < limit ? limit - elapsed : 0;
+            if (remaining < waitMs) waitMs = (DWORD)remaining;
+        }
+        if (hr == ND_PENDING) hr = admin.waitOverlapped(listener, waitMs);
         // -runfor: the target gives ITSELF a deadline.  Added because of the cascade measured
         // in DESIGN 8.78 - a suite that force-kills a target which never served a controller
         // leaves the user-mode ND provider REFUSING connections for tens of seconds
         // (0xC0000236, STATUS_CONNECTION_REFUSED), and because that target never served, it
         // would never exit on its own either: the graceful path was unreachable in exactly
         // the case that needed it.  With a deadline a suite can always wait for the exit
-        // instead of killing, which is the whole fix.  Checked here, at the top of one
-        // controller's turn, so the worst-case overshoot is one reconnect wait.
+        // instead of killing. The listener wait above uses the remaining lifetime.
         if (g_runForSec > 0 && (GetTickCount64() - g_startTick) / 1000 >= (ULONGLONG)g_runForSec) {
             printf("[runfor] %u s deadline reached without a controller to serve; exiting "
                    "cleanly so nothing has to be killed\n", g_runForSec);
@@ -4290,7 +4281,7 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
                 // wrong end of the wire.
                 char b[64];
                 printf("admin connection request failed: %s (0x%08X) after %d ms\n",
-                       ndStr(hr, b, sizeof(b)), (unsigned)hr, g_reconnectWaitMs);
+                       ndStr(hr, b, sizeof(b)), (unsigned)hr, (int)waitMs);
                 char ipStr[INET_ADDRSTRLEN] = {};
                 InetNtopA(AF_INET, &local.sin_addr, ipStr, sizeof(ipStr));
                 printf("          listener bound to %s:%u - a timeout here means nothing\n"
@@ -4925,10 +4916,8 @@ int main(int argc, char** argv) {
                "  It is how DESIGN 8.67 found that the data moves in 31 us while the\n"
                "  completion takes 12-22 ms.\n"
                "\n"
-               "  -reconnectwait is how long a target keeps listening for the NEXT\n"
-               "  controller after one goes away.  Left at 20 s the self-tests behave\n"
-               "  as they always have; a controller reset (`nvme reset`) reconnects on\n"
-               "  the kernel's own schedule, so the interop battery raises it.\n",
+               "  The target waits 15 s for its first controller and 5 s for the next.\n"
+               "  -reconnectwait <s> sets both waits. -runfor bounds listener waits.\n",
                argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
@@ -5092,13 +5081,11 @@ else if (strcmp(argv[i], "-rawwkey") == 0)                 g_publishRawRkey = tr
         else if (strcmp(argv[i], "-iscsiaddr") == 0 && i + 1 < argc) {
             g_iscsiBind = argv[++i];
         }
-        // -target only: how long to keep listening for the next controller.  A
-        // controller reset reconnects on the kernel's schedule, which is longer than
-        // the 20 s the self-tests use.
+        // An explicit interval applies to the first and subsequent controllers.
         else if (strcmp(argv[i], "-reconnectwait") == 0 && i + 1 < argc) {
             int s = atoi(argv[++i]);
             if (s < 1 || s > 3600) { printf("-reconnectwait %d: 1..3600 seconds\n", s); return 2; }
-            g_reconnectWaitMs = (ULONGLONG)s * 1000;
+            g_firstConnectWaitMs = g_reconnectWaitMs = (uint32_t)s * 1000;
         }
         // -statusfile <path>: the operator-readable state, for the reason in writeStatus.
         // install.ps1 passes it by default, so a deployed service has one without anybody

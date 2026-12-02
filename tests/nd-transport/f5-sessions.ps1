@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)][ipaddress]$ClientAddress,
     [Parameter(Mandatory)][ValidateRange(1,65535)][int]$Port,
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [ValidateRange(1,10000)][int]$Sessions = 32
+    [ValidateRange(1,10000)][int]$Sessions = 32,
+    [switch]$DelayedFirstConnect
 )
 $ErrorActionPreference = 'Stop'
 $serverExe = (Get-Item -LiteralPath $Target).FullName
@@ -31,7 +32,9 @@ try {
     # A new initiator opens an adapter and registers memory before requesting
     # its connection. Allow time for this on a busy host between controllers.
     $idleSeconds = 30
-    $server = Start-Process $serverExe -ArgumentList "-target $ServerAddress $Port -serve 0 -reconnectwait $idleSeconds" -PassThru -WindowStyle Hidden -RedirectStandardOutput $serverLog -RedirectStandardError "$dir/target.err"
+    $targetArgs = "-target $ServerAddress $Port -serve 0"
+    if (!$DelayedFirstConnect) { $targetArgs += " -reconnectwait $idleSeconds" }
+    $server = Start-Process $serverExe -ArgumentList $targetArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $serverLog -RedirectStandardError "$dir/target.err"
     $null = $server.Handle
     $stream = [IO.File]::Open($serverLog, 'Open', 'Read', 'ReadWrite')
     $reader = [IO.StreamReader]::new($stream)
@@ -43,6 +46,7 @@ try {
             if ($server.HasExited -or $ready.Elapsed.TotalSeconds -ge 30) { throw "Listener did not rearm before session $n. See $serverLog" }
             if ($null -eq $line) { Start-Sleep -Milliseconds 50 }
         } while ($true)
+        if ($DelayedFirstConnect -and $n -eq 1) { Start-Sleep -Seconds 7 }
         $server.Refresh()
         $handles = $server.HandleCount
         $queues = $pattern[($n - 1) % $pattern.Count]
