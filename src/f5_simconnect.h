@@ -6,6 +6,7 @@
 #pragma once
 #include <deque>
 #include <functional>
+#include <algorithm>
 
 namespace f5sim {
 
@@ -27,7 +28,6 @@ struct Region {
     }
 };
 
-// A single posted receive is enough for this serial request/response test.
 // Both the local SGE and the remote key/address must belong to the link.
 class Endpoint final : public IND2QueuePair, public IND2CompletionQueue {
 public:
@@ -64,17 +64,17 @@ public:
         return count;
     }
     STDMETHODIMP Receive(void* ctx, const ND2_SGE* s, ULONG count) override {
-        if (!valid(s, count) || posted.Buffer) return E_INVALIDARG;
-        posted = *s;
-        recvContext = ctx;
+        if (!valid(s, count) || receives.size() >= kCapSlots) return E_INVALIDARG;
+        receives.push_back({*s, ctx});
         return ND_SUCCESS;
     }
     STDMETHODIMP Send(void* ctx, const ND2_SGE* s, ULONG count, ULONG) override {
-        if (!peer || !peer->posted.Buffer) return ND_CONNECTION_INVALID;
-        if (!valid(s, count) || s->BufferLength > peer->posted.BufferLength) return E_INVALIDARG;
-        memcpy(peer->posted.Buffer, s->Buffer, s->BufferLength);
-        peer->post(peer->recvContext, Nd2RequestTypeReceive, s->BufferLength);
-        peer->posted = {};
+        if (!peer || peer->receives.empty()) return ND_CONNECTION_INVALID;
+        auto receive = peer->receives.front();
+        if (!valid(s, count) || s->BufferLength > receive.sge.BufferLength) return E_INVALIDARG;
+        memcpy(receive.sge.Buffer, s->Buffer, s->BufferLength);
+        peer->receives.pop_front();
+        peer->post(receive.context, Nd2RequestTypeReceive, s->BufferLength);
         post(ctx, Nd2RequestTypeSend, s->BufferLength);
         // Only a host SEND drives the simulated target event loop.
         return dispatch && !dispatch() ? E_FAIL : ND_SUCCESS;
@@ -88,8 +88,8 @@ public:
 
 private:
     Region& region;
-    ND2_SGE posted{};
-    void* recvContext = nullptr;
+    struct ReceiveSlot { ND2_SGE sge; void* context; };
+    std::deque<ReceiveSlot> receives;
     std::deque<ND2_RESULT> results;
 
     bool valid(const ND2_SGE* s, ULONG count) const {
@@ -196,9 +196,12 @@ struct Link final : IND2Connector {
         else nvmeof_rdma_fill_req(&pd, qid, kSqDepth, controller);
         if (pd.qid != qid || pd.cntlid != controller) return false;
         if (qid && (qid > state.ioQueuesGranted || controller != state.cntlid)) return false;
-        const size_t off = qid ? kIoCapOff : kAdminCapOff;
-        void* ctx = qid ? CTX_IO_CAP(0, 0) : reinterpret_cast<void*>(CTX_ADMIN_CAP_BASE);
-        if (!target.queue.postReceive(targetRegion.device.region(off), 64, ctx)) return false;
+        void* adminCtx = reinterpret_cast<void*>(CTX_ADMIN_CAP_BASE);
+        if (qid) {
+            if (!TargetIoRing{target.queue, targetRegion.device, qid - 1}.receive(0, kCapSlots)) return false;
+        } else if (!target.queue.postReceive(targetRegion.device.region(kAdminCapOff), 64, adminCtx)) {
+            return false;
+        }
         sockaddr_in loop{};
         loop.sin_family = AF_INET;
         loop.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -212,22 +215,23 @@ struct Link final : IND2Connector {
             host.queue.conn->GetPrivateData(&acc, &size) != ND_SUCCESS || size != sizeof(acc) ||
             acc.recfmt != 0 || acc.crqsize != kSqDepth ||
             host.queue.conn->CompleteConnect(&host.queue.ov) != ND_SUCCESS) return false;
-        host.dispatch = [this, ctx]() {
-            ND2_RESULT r{};
-            while (target.queue.poll(&r, true)) {
-                if (!ndOk(r.Status)) return false;
-                if (r.RequestType == Nd2RequestTypeReceive && r.RequestContext == ctx && r.BytesTransferred == 64) {
-                    bool ok = qid ? targetIo(target.queue, targetRegion.device, state, 0, 0)
-                                  : targetAdmin(target.queue, targetRegion.device, state, 0);
-                    if (!ok) return false;
-                } else if (qid && r.RequestContext == CTX_IO_DATA(0, 0)) {
-                    if (!targetIoComplete(target.queue, targetRegion.device, state, 0, 0, r.Status)) return false;
-                } else if (r.RequestType != Nd2RequestTypeSend) {
-                    return false;
-                }
+        host.dispatch = [this]() { return pump(); };
+        return true;
+    }
+    bool pump() {
+        ND2_RESULT r{};
+        while (target.queue.poll(&r, true)) {
+            if (qid) {
+                bool dead = false;
+                if (!dispatchTargetIo(target.queue, targetRegion.device, state, qid - 1, r, dead) || dead) return false;
+            } else if (!ndOk(r.Status)) {
+                return false;
+            } else if (r.RequestType == Nd2RequestTypeReceive && (uintptr_t)r.RequestContext == CTX_ADMIN_CAP_BASE && r.BytesTransferred == 64) {
+                if (!targetAdmin(target.queue, targetRegion.device, state, 0)) return false;
+            } else if (r.RequestType != Nd2RequestTypeSend) {
+                return false;
             }
-            return true;
-        };
+        }
         return true;
     }
     bool command(uint8_t* cap, uint16_t cid, Completion& result) {
@@ -343,18 +347,108 @@ static bool checkRejectedConnect(Region& host, Region& target) {
            admin.host.queue.conn->CompleteConnect(&admin.host.queue.ov) == ND_INVALID_DEVICE_STATE;
 }
 
+// Fill all four queues before servicing any. Every QP uses the same CIDs,
+// with a different payload per (queue, slot). A DSM among the reads must
+// wait for its range list without swallowing adjacent receive or data CQEs.
+static bool checkIoBurst(Region& host, Region& target) {
+    F5State state{};
+    state.ioQueuesGranted = 4;
+    Link links[] = {{host, target, state, 1}, {host, target, state, 2},
+                    {host, target, state, 3}, {host, target, state, 4}};
+    for (auto& link : links) {
+        if (!link.connect(state.cntlid)) return false;
+        link.host.dispatch = {};
+    }
+    constexpr size_t bytes = 65536;
+    for (bool writing : {true, false}) {
+        for (auto& link : links) {
+            const int qi = link.qid - 1;
+            for (size_t slot = 0; slot < kCapSlots; ++slot) {
+                const size_t index = qi * kCapSlots + slot;
+                uint8_t* data = host.device.region(kNsOff + index * bytes);
+                const auto ring = TargetIoRing{link.host.queue, host.device, qi};
+                uint8_t* cap = ring.capsule(slot).address;
+                uint8_t* response = host.device.region(kIoRespOff + qi * kIoRespStride + slot * 16);
+                const bool dsm = !writing && slot == 1;
+                memset(data, writing ? (int)index + 1 : 0, bytes);
+                const auto opcode = dsm ? NVMEOF_OPC_DSM : writing ? NVMEOF_OPC_WRITE : NVMEOF_OPC_READ;
+                fabricHeader(cap, static_cast<uint8_t>(opcode), (uint16_t)slot, 0);
+                nvmeof_wr32(cap + 4, 1);
+                if (dsm) {
+                    nvmeof_wr32(data + 4, 1); // one block; no deallocation requested
+                } else {
+                    nvmeof_wr64(cap + 40, index * (bytes / kBlockSize));
+                    nvmeof_wr32(cap + 48, bytes / kBlockSize - 1);
+                }
+                nvmeof_sgl_set_keyed(reinterpret_cast<nvmeof_sgl*>(cap + 24), (uintptr_t)data,
+                                     dsm ? NVMEOF_DSM_RANGE_SIZE : (uint32_t)bytes, host.device.rkey);
+                if (!link.host.queue.postReceive(response, 16, CTX_IO_RESP(qi, slot)) ||
+                    !link.host.queue.send(cap, 64, CTX_IO_CAP(qi, slot))) return false;
+            }
+        }
+        for (auto& link : links) {
+            if (!link.pump()) return false;
+            const int qi = link.qid - 1;
+            bool seen[kCapSlots]{};
+            for (size_t slot = 0; slot < kCapSlots; ++slot) {
+                if (!ndOk(link.host.queue.reap(CTX_IO_RESP(qi, slot), nullptr, 100))) return false;
+                const uint8_t* reply = host.device.region(kIoRespOff + qi * kIoRespStride + slot * 16);
+                uint16_t cid = nvmeof_rd16(reply + 12);
+                if (cid >= kCapSlots || seen[cid] || !statusOk(nvmeof_rd16(reply + 14))) return false;
+                seen[cid] = true;
+                if (!ndOk(link.host.queue.reap(CTX_IO_CAP(qi, slot), nullptr, 100))) return false;
+                if (!writing && slot == 1) continue;
+                size_t index = qi * kCapSlots + slot;
+                const uint8_t* block = (writing ? target : host).device.region(kNsOff + index * bytes);
+                if (!std::all_of(block, block + bytes, [index](uint8_t b) { return b == index + 1; })) return false;
+            }
+            if (!link.host.idle() || !link.target.idle()) return false;
+        }
+    }
+    return state.dsmCommands == 4;
+}
+
+static bool checkReplyReuse(Region& host, Region& target) {
+    F5State state{};
+    Endpoint sender(target, 1), receiver(host, 1);
+    sender.peer = &receiver;
+    receiver.peer = &sender;
+    TargetIoRing ring{sender.queue, target.device, 0};
+    uint8_t* replies = host.device.region(kIoRespOff);
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!receiver.queue.postReceive(replies + i * 16, 16, CTX_IO_RESP(0, i))) return false;
+    }
+    // Deliver two commands to the same slot before the event loop drains
+    // the first local SEND. The next reply must reap that SEND itself.
+    if (!ring.reply(state, 0, 41, 0, 0, false)) return false;
+    if (!receiver.queue.send(host.device.region(kIoCapOff), 64, CTX_CAP)) return false;
+    ND2_RESULT r{};
+    if (!ndOk(sender.queue.reap(CTX_IO_CAP(0, 0), &r, 100))) return false;
+    if (!ring.reply(state, 0, 42, 1, NVMEOF_SC_CONNECT_INVALID_PARAM, true)) return false;
+    if (nvmeof_rd16(replies + 12) != 41 || nvmeof_rd16(replies + 14) != NVMEOF_STATUS_CQE(0, 0) ||
+        nvmeof_rd16(replies + 28) != 42 ||
+        nvmeof_rd16(replies + 30) != (NVMEOF_STATUS_CQE(1, NVMEOF_SC_CONNECT_INVALID_PARAM) | NVMEOF_STATUS_DNR)) return false;
+    if (!sender.queue.poll(&r) || r.RequestContext != CTX_IO_RESP(0, 0)) return false;
+    bool dead = false;
+    if (!dispatchTargetIo(sender.queue, target.device, state, 0, r, dead) || sender.queue.poll(&r)) return false;
+    // One receive is still posted. The provider refuses the last post of
+    // this batch, and a failed re-arm must not send a response.
+    if (ring.receive(0, kCapSlots) || ring.reply(state, 0, 43, 0, 0, false)) return false;
+    return sender.idle() && !state.io[0][0].replyPending;
+}
+
 static int run() {
     Region host(0x12345678, 0x34812567), target(0x13579bdf, 0x5f21ac48);
     std::vector<uint8_t> expected(64 * 1024);
     for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<uint8_t>((i * 17) ^ (i >> 8));
     printf("F5 in-process NetworkDirect simulation (RAM namespace)\n");
     if (!checkRejectedConnect(host, target) || !session(host, target, true, expected) ||
-        !session(host, target, false, expected)) {
+        !session(host, target, false, expected) || !checkIoBurst(host, target) || !checkReplyReuse(host, target)) {
         fprintf(stderr, "Simulated connection FAILED\n");
         return 1;
     }
     printf("PASS: unsupported CM format rejected, two simulated controller sessions, admin and I/O Connect, Identify, "
-           "64 KiB write, Flush, readback and readback after reconnect\n");
+           "64 KiB write, Flush, readback and readback after reconnect; four 32-slot queues with interleaved DSM\n");
     return 0;
 }
 } // namespace f5sim

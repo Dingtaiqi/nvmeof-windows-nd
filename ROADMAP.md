@@ -1,13 +1,13 @@
 # Windows NVMe-oF 开发路线
 
-更新于 2026-11-29。下一项开发工作是把 F5 目标端的一条 NetworkDirect I/O 队列迁入 Rust，并用现有 C++ 发起端验证读、写、Flush 和断线清理。另一条工作线是让 Windows 原生 StorPort 驱动通过物理 RDMA 网卡挂载 Linux 导出的盘。两条工作线可以独立验收。[当前支持范围](README.zh-CN.md) · [历次测试记录](TESTING.md) · [2026 年 10 月路线图存档](https://github.com/Dingtaiqi/nvmeof-windows-nd/blob/7fd32c67e186273ff3e29cafe30ed8bf055e7839/ROADMAP.md)
+更新于 2026-12-02。F5 可选构建已用 Rust 提交目标端 I/O 队列操作。下一步在物理 RDMA 链路上复测四队列读写、不同完成顺序和传输中断，再迁移注册缓冲区与队列的创建和释放。另一条工作线是让 Windows 原生 StorPort 驱动通过物理 RDMA 网卡挂载 Linux 导出的盘。[当前支持范围](README.zh-CN.md) · [历次测试记录](TESTING.md) · [2026 年 10 月路线图存档](https://github.com/Dingtaiqi/nvmeof-windows-nd/blob/7fd32c67e186273ff3e29cafe30ed8bf055e7839/ROADMAP.md)
 
 ## 已验收的起点
 
 | 路径 | 已有证据与适用范围 |
 | --- | --- |
 | Windows 用户态 NDv2 | Rust 可枚举适配器并按本地地址绑定。微软 SDK 的独立 C 程序对照了四个地址的全部 22 个字段。ConnectX-3 Pro 同机双口完成 490 次连接，64 KiB、深度 16 的传输吞吐中位数为 2.705 GB/s。[传输报告及逐轮数据](evidence/nd-transport-connectx3-2026-11-29.md) |
-| Windows F5 存储目标端 | 可选构建使用 Rust 文件后端，目标队列仍由 C++ 驱动。两种后端均通过四队列 128 MiB 写入与读回、Flush 和镜像独立校验。另有超过 2 TiB 边界的 FUA 读写记录。[F5 回归与物理测试](TESTING.md#rust-file-target--rust-文件目标端) |
+| Windows F5 存储目标端 | 可选构建用 Rust 投递接收环、提交单边 RDMA 读写、编码并发送 NVMe 完成项。12 月 2 日软件验证覆盖四队列并发和单队列 128 MiB 文件校验。11 月的物理四队列、128 MiB 记录使用 Rust 文件后端和 C++ 队列。[F5 回归与物理测试](TESTING.md#rust-file-target--rust-文件目标端) |
 | Windows 原生 RDMA 磁盘 | StorPort 已在同机物理双口上挂载 Windows F5 的 NTFS 盘，目标进程重启后恢复。Windows 双机的软件 NDK 路径另有活动 I/O 恢复记录。内核实现当前使用一条 I/O 队列，每次执行一条命令。[物理挂盘](evidence/native-rdma-connectx3-2026-11-29.md) · [内核实现范围](evidence/native-rdma-storport-2026-11-29.md) · [双机记录](TESTING.md#windows-to-windows-sustained-test--windows-双机持续验证) |
 | Windows 原生 TCP 磁盘 | 已在 Linux 目标上验证大容量命名空间、重启后恢复盘符，并有相同目标下的 Windows/Linux 发起端性能对照。后续驱动变更沿用这套负载回归。[大容量挂盘](evidence/windows-kernel-parity-2026-11-29.md) · [TCP 性能基线](evidence/nvmetcp-perf-2026-11-28.md) |
 

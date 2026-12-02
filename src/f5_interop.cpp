@@ -2609,7 +2609,7 @@ struct F5State {
     // be in flight, and no two commands ever share an entry.  The table is indexed
     // by queue as well as slot, because each of the eight queue pairs owns its own
     // ring and its own in-flight commands.
-    struct IoSlot { bool used = false; uint16_t cid = 0; bool isWrite = false;
+    struct IoSlot { bool used = false; bool replyPending = false; uint16_t cid = 0; bool isWrite = false;
                     uint32_t bytes = 0; uint64_t slba = 0;
                     // -nvmetiming: when this command's capsule was decoded.  t0 for the
                     // target's own duration, tQpc for cross-process correlation (a
@@ -2623,12 +2623,6 @@ struct F5State {
     int      ioPerQueue[kMaxIoQueues] = {};
     int      ioQueuesConnected = 0;
 
-    // Capsules whose completion was seen while this target was waiting for a data
-    // transfer.  They are queued, not dropped: nvmeof::Queue::reap() DISCARDS a
-    // completion it is not waiting for, and that is what made a pipelined burst
-    // answer 1 of 4 commands (DESIGN 8.40 note; the same trap as F4's bug 2).
-    int      pending[kCapSlots] = {};
-    int      pendingCount = 0;
     const char* subnqn = "nqn.2024-01.local.rdma:windows-nd";
 
     // ---- discovery ----
@@ -2866,37 +2860,14 @@ static void buildDiscoveryLog(uint8_t* buf, Device& d, const F5State& st) {
 }
 
 
-// Wait for one specific data-transfer completion WITHOUT discarding anything else.
-//
-// Queue::reap(expect, ...) throws away every completion whose context is not the
-// one being waited for, which is exactly wrong here: while this target is reading
-// a Connect's 1024 bytes, the next admin capsule can complete, and while it is
-// moving a Read's data, the next I/O capsule can complete.  Those completions are
-// queued into st.pending and processed by the main loop afterwards.
-static bool waitForData(Queue& q, Device& d, F5State& st, void* dataCtx) {
-    (void)d;
-    ULONGLONG t0 = GetTickCount64();
-    for (;;) {
-        ND2_RESULT r = {};
-        if (q.poll(&r)) {
-            if (r.RequestContext == dataCtx) {
-                char b[64];
-                printf("  [data]  completion for the transfer: status=%s bytes=%u\n",
-                       ndStr(r.Status, b, sizeof(b)), (unsigned)r.BytesTransferred);
-                return ndOk(r.Status) != 0;
-            }
-            uintptr_t x = (uintptr_t)r.RequestContext;
-            if (x >= CTX_ADMIN_CAP_BASE && x < CTX_ADMIN_CAP_BASE + kCapSlots &&
-                ndOk(r.Status) && r.BytesTransferred == 64) {
-                int slot = (int)(x - CTX_ADMIN_CAP_BASE);
-                if (st.pendingCount < (int)kCapSlots) st.pending[st.pendingCount++] = slot;
-                printf("  [admin] slot %d arrived during a data transfer; queued\n", slot);
-            }
-            continue;
-        }
-        if (GetTickCount64() - t0 >= kWaitMs) return false;
-        SwitchToThread();
-    }
+// Queue::reap preserves other slots for the regular completion dispatcher.
+static bool waitForData(Queue& q, void* dataCtx) {
+    ND2_RESULT r{};
+    HRESULT hr = q.reap(dataCtx, &r, kWaitMs);
+    char b[64];
+    printf("  [data]  transfer completion: status=%s bytes=%u\n",
+           ndStr(hr, b, sizeof(b)), (unsigned)r.BytesTransferred);
+    return ndOk(hr);
 }
 
 // Post one one-sided transfer and wait for it - or, when there is nothing to move,
@@ -2918,7 +2889,7 @@ static bool waitForData(Queue& q, Device& d, F5State& st, void* dataCtx) {
 // RDMA Write this provider reports a value unrelated to the request (a 512-byte write
 // completed as "bytes=643", twice), so printing it as if it were the length invents a
 // number.  The length that was asked for is what gets printed.
-static bool carryData(Queue& q, Device& d, F5State& st, const char* what, bool isWrite,
+static bool carryData(Queue& q, const char* what, bool isWrite,
                       void* buf, uint32_t len, uint64_t remoteAddr, uint32_t remoteKey,
                       void* ctx) {
     if (len == 0) {
@@ -2931,28 +2902,10 @@ static bool carryData(Queue& q, Device& d, F5State& st, const char* what, bool i
     } else {
         if (!q.read(buf, len, remoteAddr, remoteKey, ctx)) return false;
     }
-    ULONGLONG t0 = GetTickCount64();
-    for (;;) {
-        ND2_RESULT r = {};
-        if (q.poll(&r)) {
-            if (r.RequestContext == ctx) {
-                char b[64];
-                printf("  [data]  %s: %s, %u bytes asked for\n", what,
-                       ndStr(r.Status, b, sizeof(b)), len);
-                return ndOk(r.Status) != 0;
-            }
-            uintptr_t x = (uintptr_t)r.RequestContext;
-            if (x >= CTX_ADMIN_CAP_BASE && x < CTX_ADMIN_CAP_BASE + kCapSlots &&
-                ndOk(r.Status) && r.BytesTransferred == 64) {
-                int slot = (int)(x - CTX_ADMIN_CAP_BASE);
-                if (st.pendingCount < (int)kCapSlots) st.pending[st.pendingCount++] = slot;
-                printf("  [admin] slot %d arrived during a data transfer; queued\n", slot);
-            }
-            continue;
-        }
-        if (GetTickCount64() - t0 >= kWaitMs) return false;
-        SwitchToThread();
-    }
+    HRESULT hr = q.reap(ctx, nullptr, kWaitMs);
+    char b[64];
+    printf("  [data]  %s: %s, %u bytes asked for\n", what, ndStr(hr, b, sizeof(b)), len);
+    return ndOk(hr);
 }
 
 // Answer one Auth Send (fctype 0x05) or Auth Receive (fctype 0x06) capsule.
@@ -3031,7 +2984,7 @@ static void targetAuth(Queue& q, Device& d, F5State& st, const uint8_t* cap,
             *psc = NVMEOF_SC_DATA_XFER_ERROR;
             return;
         }
-        if (!waitForData(q, d, st, CTX_DATA)) {
+        if (!waitForData(q, CTX_DATA)) {
             printf("  [auth] Auth Send: the Read did not complete; the command is "
                    "abandoned without an answer\n");
             st.authAborted++;
@@ -3073,7 +3026,7 @@ static void targetAuth(Queue& q, Device& d, F5State& st, const uint8_t* cap,
                "auth_id=0x%02X)\n", len, (unsigned)got, buf[0], buf[1]);
         // `len` is the host's allocation length, so it is host-controlled and may be 0;
         // carryData() refuses to post a 0-byte transfer (see its comment).
-        if (!carryData(q, d, st, "Auth Receive", true, buf, len, sgl.addr, sgl.key, CTX_DATA)) {
+        if (!carryData(q, "Auth Receive", true, buf, len, sgl.addr, sgl.key, CTX_DATA)) {
             printf("  [auth] Auth Receive: the RDMA Write of %u bytes was NOT posted\n", len);
             *psc = NVMEOF_SC_DATA_XFER_ERROR;
             return;
@@ -3272,7 +3225,7 @@ static bool targetAdmin(Queue& q, Device& d, F5State& st, int slot) {
                 printf("        connect data: RDMA Read posted (addr=0x%llX key=0x%08X len=%u)\n",
                        (unsigned long long)sgl.addr, sgl.key,
                        (unsigned)NVMEOF_CONNECT_DATA_SIZE);
-                if (!waitForData(q, d, st, CTX_DATA)) {
+                if (!waitForData(q, CTX_DATA)) {
                     printf("        connect data: the Read did not complete - no answer is sent\n");
                     sc = NVMEOF_SC_DATA_XFER_ERROR;
                 }
@@ -3529,7 +3482,7 @@ static bool targetAdmin(Queue& q, Device& d, F5State& st, int slot) {
                 printf("        Identify carries %u bytes, not %u -> SGL_INVALID_DATA\n",
                        sgl.len, (unsigned)NVMEOF_IDENTIFY_SIZE);
                 sc = NVMEOF_SC_SGL_INVALID_DATA;
-            } else if (!carryData(q, d, st, "Identify", true, src, NVMEOF_IDENTIFY_SIZE,
+            } else if (!carryData(q, "Identify", true, src, NVMEOF_IDENTIFY_SIZE,
                                   sgl.addr, sgl.key, CTX_DATA)) {
                 sc = NVMEOF_SC_DATA_XFER_ERROR;
             }
@@ -3682,7 +3635,7 @@ static bool targetAdmin(Queue& q, Device& d, F5State& st, int slot) {
                        (unsigned long long)lpo);
             }
             if (!q.write(buf + lpo, asked, sgl.addr, sgl.key, CTX_DATA)) sc = NVMEOF_SC_DATA_XFER_ERROR;
-            else if (!waitForData(q, d, st, CTX_DATA)) sc = NVMEOF_SC_DATA_XFER_ERROR;
+            else if (!waitForData(q, CTX_DATA)) sc = NVMEOF_SC_DATA_XFER_ERROR;
         }
     } else {
         printf("  [admin] UNHANDLED opcode=0x%02X - a real host sent this\n", opcode);
@@ -3740,6 +3693,68 @@ static uint8_t validateWriteZeroes(uint32_t nsid, uint64_t slba, uint32_t blocks
     return NVMEOF_SC_SUCCESS;
 }
 
+struct F5IoBuffer {
+    uint8_t* address;
+    uintptr_t context;
+};
+
+#ifdef F5_RUST_FILE_BACKEND
+extern "C" HRESULT f5_io_receive(IND2QueuePair*, uint32_t, F5IoBuffer, uint32_t count);
+extern "C" HRESULT f5_io_transfer(IND2QueuePair*, uint32_t, F5IoBuffer, uint32_t bytes,
+                                   uint64_t remoteAddress, uint32_t wireKey, uint8_t hostWrite);
+extern "C" HRESULT f5_io_reply(IND2QueuePair*, uint32_t, F5IoBuffer capsule, F5IoBuffer response,
+                                uint16_t cid, uint8_t sct, uint8_t sc, uint8_t dnr);
+#endif
+
+struct TargetIoRing {
+    Queue& q;
+    Device& d;
+    int qi;
+
+    F5IoBuffer capsule(size_t slot) const {
+        return { d.region(kIoCapOff + qi * kIoCapStride + slot * 64), (uintptr_t)CTX_IO_CAP(qi, slot) };
+    }
+    bool receive(size_t first, size_t count) const {
+        if (first >= kCapSlots || !count || count > kCapSlots - first) return false;
+#ifdef F5_RUST_FILE_BACKEND
+        return ndOk(f5_io_receive(q.qp, d.lkey, capsule(first), (uint32_t)count));
+#else
+        for (size_t i = first; i < first + count; ++i) {
+            const auto cap = capsule(i);
+            if (!q.postReceive(cap.address, 64, (void*)cap.context)) return false;
+        }
+        return true;
+#endif
+    }
+    bool transfer(int slot, uint8_t* buffer, uint32_t bytes, const Sgl& sgl, bool hostWrite) const {
+        void* ctx = CTX_IO_DATA(qi, slot);
+#ifdef F5_RUST_FILE_BACKEND
+        return ndOk(f5_io_transfer(q.qp, d.lkey, { buffer, (uintptr_t)ctx }, bytes,
+                                   sgl.addr, sgl.key, hostWrite));
+#else
+        return hostWrite ? q.read(buffer, bytes, sgl.addr, sgl.key, ctx)
+                         : q.write(buffer, bytes, sgl.addr, sgl.key, ctx);
+#endif
+    }
+    bool reply(F5State& st, int slot, uint16_t cid, uint8_t sct, uint8_t sc, bool dnr) const {
+        auto& pending = st.io[qi][slot].replyPending;
+        void* ctx = CTX_IO_RESP(qi, slot);
+        // The peer can reuse a receive slot before our local SEND completes.
+        // The registered response buffer still belongs to that SEND.
+        if (pending && !ndOk(q.reap(ctx, nullptr, kWaitMs))) return false;
+        uint8_t* response = d.region(kIoRespOff + qi * kIoRespStride + slot * 16);
+#ifdef F5_RUST_FILE_BACKEND
+        pending = ndOk(f5_io_reply(q.qp, d.lkey, capsule(slot), { response, (uintptr_t)ctx },
+                                   cid, sct, sc, dnr));
+#else
+        if (dnr) buildCompletionDnr(response, cid, 0, 0, sct, sc);
+        else buildCompletion(response, cid, 0, 0, sct, sc);
+        pending = receive(slot, 1) && q.send(response, 16, ctx);
+#endif
+        return pending;
+    }
+};
+
 // Answer one I/O capsule.  Same shape as the admin path, with the NVM command
 // set: Read, Write, Flush - and the SGL subtypes a real host marks.
 //
@@ -3748,9 +3763,8 @@ static uint8_t validateWriteZeroes(uint32_t nsid, uint64_t slba, uint32_t blocks
 // table the command occupies.  Getting any of them wrong shows up as a host whose
 // I/O hangs on one queue while another keeps working.
 static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
-    const size_t capOff  = kIoCapOff  + (size_t)qi * kIoCapStride  + (size_t)slot * 64;
-    const size_t respOff = kIoRespOff + (size_t)qi * kIoRespStride + (size_t)slot * 16;
-    const uint8_t* cap = d.region(capOff);
+    TargetIoRing ring{q, d, qi};
+    const uint8_t* cap = ring.capsule(slot).address;
     uint8_t  op = cap[0];
     uint16_t cid = nvmeof_rd16(cap + 2);
     uint8_t  sct = NVMEOF_SCT_GENERIC, sc = NVMEOF_SC_SUCCESS;
@@ -3762,19 +3776,14 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
     if (!nvmeof_sqe_flags_ok(cap[1])) {
         printf("  [io]    SQE flags 0x%02X refused: nvmet wants PSDT = 0b01 (0x40)\n", cap[1]);
         st.unknownIo++;
-        buildCompletionDnr(d.region(respOff), cid, 0, 0,
-                           NVMEOF_SCT_GENERIC, NVMEOF_SC_INVALID_FIELD);
-        q.postReceive(d.region(capOff), 64, CTX_IO_CAP(qi, slot));
-        return q.send(d.region(respOff), 16, CTX_IO_RESP(qi, slot));
+        return ring.reply(st, slot, cid, NVMEOF_SCT_GENERIC, NVMEOF_SC_INVALID_FIELD, true);
     }
     {
         uint8_t dsct = NVMEOF_SCT_GENERIC, dsc = NVMEOF_SC_SUCCESS;
         if (nvmeof_sgl_check_rdma(cap + 24, op == NVMEOF_OPC_WRITE ? 1 : 0, &dsct, &dsc)) {
             printf("  [io]    dptr 0x%02X refused (nvmet's RDMA transport rule)\n", cap[39]);
             st.unknownIo++;
-            buildCompletionDnr(d.region(respOff), cid, 0, 0, dsct, dsc);
-            q.postReceive(d.region(capOff), 64, CTX_IO_CAP(qi, slot));
-            return q.send(d.region(respOff), 16, CTX_IO_RESP(qi, slot));
+            return ring.reply(st, slot, cid, dsct, dsc, true);
         }
     }
 
@@ -3833,9 +3842,7 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
             // commands in flight sends the next capsule immediately.
             uint8_t* ns = nsIoBuffer(d, slba, qi, slot);
             bool ready = op != NVMEOF_OPC_READ || !g_streamFile || nsFileIo(offset, ns, bytes, false);
-            bool ok = ready && ((op == NVMEOF_OPC_WRITE)
-                          ? q.read(ns, bytes, sgl.addr, sgl.key, CTX_IO_DATA(qi, slot))
-                          : q.write(ns, bytes, sgl.addr, sgl.key, CTX_IO_DATA(qi, slot)));
+            bool ok = ready && ring.transfer(slot, ns, bytes, sgl, op == NVMEOF_OPC_WRITE);
             if (!ok) {
                 sc = NVMEOF_SC_DATA_XFER_ERROR;
             } else {
@@ -3914,8 +3921,20 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
         }
         else {
             uint8_t* list = d.region(kDsmOff);
-            if (!carryData(q, d, st, "DSM range list", false, list, sgl.len,
-                           sgl.addr, sgl.key, CTX_DATA)) {
+            bool fetched = ring.transfer(slot, list, sgl.len, sgl, true);
+            if (fetched) {
+                void* ctx = CTX_IO_DATA(qi, slot);
+                ND2_RESULT result{};
+                HRESULT hr = q.reap(ctx, &result, kWaitMs);
+                // Until the provider returns this request the shared DSM list
+                // is still its DMA destination. Tear down before reusing it.
+                if (result.RequestContext != ctx) {
+                    printf("  [io] q%d DSM wait ended before completion (0x%08X)\n", qi + 1, (unsigned)hr);
+                    return false;
+                }
+                fetched = ndOk(hr);
+            }
+            if (!fetched) {
                 sc = NVMEOF_SC_DATA_XFER_ERROR;
             } else {
 #ifdef F5_RUST_FILE_BACKEND
@@ -4019,17 +4038,13 @@ static bool targetIo(Queue& q, Device& d, F5State& st, int qi, int slot) {
         sc = NVMEOF_SC_INVALID_OPCODE;
     }
 
-    if (dnr) buildCompletionDnr(d.region(respOff), cid, 0, 0, sct, sc);
-    else     buildCompletion(d.region(respOff), cid, 0, 0, sct, sc);
-    q.postReceive(d.region(capOff), 64, CTX_IO_CAP(qi, slot));
-    return q.send(d.region(respOff), 16, CTX_IO_RESP(qi, slot));
+    return ring.reply(st, slot, cid, sct, sc, dnr);
 }
 
 // The other half: a data transfer for (queue `qi`, slot `slot`) has completed, so
 // the command can be answered and that slot can take the next one.
 static bool targetIoComplete(Queue& q, Device& d, F5State& st, int qi, int slot, HRESULT status) {
-    const size_t capOff  = kIoCapOff  + (size_t)qi * kIoCapStride  + (size_t)slot * 64;
-    const size_t respOff = kIoRespOff + (size_t)qi * kIoRespStride + (size_t)slot * 16;
+    TargetIoRing ring{q, d, qi};
     uint8_t sct = NVMEOF_SCT_GENERIC, sc = NVMEOF_SC_SUCCESS;
     if (!ndOk(status)) {
         char b[64];
@@ -4038,12 +4053,11 @@ static bool targetIoComplete(Queue& q, Device& d, F5State& st, int qi, int slot,
     }
     const auto& io = st.io[qi][slot];
     if (sc == NVMEOF_SC_SUCCESS && io.isWrite && nsFileActive()) {
-        bool fua = (nvmeof_rd32(d.region(capOff) + 48) & (1u << 30)) != 0;
+        bool fua = (nvmeof_rd32(ring.capsule(slot).address + 48) & (1u << 30)) != 0;
         if ((g_streamFile || fua) && !nsFileIo(io.slba * kBlockSize, nsIoBuffer(d, io.slba, qi, slot), io.bytes, true))
             sc = NVMEOF_SC_INTERNAL;
         else if (fua && !nsFileSync()) sc = NVMEOF_SC_INTERNAL;
     }
-    buildCompletion(d.region(respOff), io.cid, 0, 0, sct, sc);
     st.io[qi][slot].used = false;
     if (g_nvmeTiming) {
         printf("    [nvme] target got capsule qpc=%lld, %s %u B: %lld us from capsule to answer\n",
@@ -4055,11 +4069,10 @@ static bool targetIoComplete(Queue& q, Device& d, F5State& st, int qi, int slot,
     }
     // Re-arm this slot BEFORE answering: the host may send the next command the
     // instant it sees the completion (DESIGN 8.10(4)).
-    q.postReceive(d.region(capOff), 64, CTX_IO_CAP(qi, slot));
     auto tPost = std::chrono::steady_clock::now();
-    bool sent = q.send(d.region(respOff), 16, CTX_IO_RESP(qi, slot));
-    if (g_nvmeTiming) {
-        // How long the SEND call itself takes, and how long its own completion takes
+    bool sent = ring.reply(st, slot, io.cid, sct, sc, false);
+    if (sent && g_nvmeTiming) {
+        // How long preparing and posting the reply takes, and how long its completion takes
         // to appear locally.  Together they separate "the reply never made it onto the
         // wire" from "the reply left but the initiator did not see it": the initiator
         // measured 23-45 ms waiting for this 16-byte reply while this target produced
@@ -4067,14 +4080,44 @@ static bool targetIoComplete(Queue& q, Device& d, F5State& st, int qi, int slot,
         auto tCall = std::chrono::steady_clock::now();
         ND2_RESULT rr = {};
         HRESULT sst = q.reap(CTX_IO_RESP(qi, slot), &rr, 2000);
+        if (ndOk(sst)) st.io[qi][slot].replyPending = false;
         auto tDone = std::chrono::steady_clock::now();
-        printf("    [nvme] target reply: send call %lld us, own completion %lld us (%s) qpc=%lld\n",
+        printf("    [nvme] target reply: reply post %lld us, own completion %lld us (%s) qpc=%lld\n",
                (long long)std::chrono::duration_cast<std::chrono::microseconds>(tCall - tPost).count(),
                (long long)std::chrono::duration_cast<std::chrono::microseconds>(tDone - tPost).count(),
                ndOk(sst) ? "ok" : "not seen in 2 s",
                nowUs());
+        if (!ndOk(sst)) return false;
     }
     return sent;
+}
+
+static bool dispatchTargetIo(Queue& q, Device& d, F5State& st, int qi, const ND2_RESULT& r, bool& dead) {
+    const uintptr_t ctx = (uintptr_t)r.RequestContext;
+    const uintptr_t cap = (uintptr_t)CTX_IO_CAP(qi, 0);
+    const uintptr_t data = (uintptr_t)CTX_IO_DATA(qi, 0);
+    const uintptr_t resp = (uintptr_t)CTX_IO_RESP(qi, 0);
+    if (r.Status == ND_CANCELED) {
+        printf("  [io] q%d: request canceled; closing queue\n", qi + 1);
+        dead = true;
+        return true;
+    }
+    if (ctx >= cap && ctx < cap + kCapSlots) {
+        const int slot = (int)(ctx - cap);
+        if (ndOk(r.Status) && r.BytesTransferred == 64) return targetIo(q, d, st, qi, slot);
+        printf("  [io] q%d slot %d received %u bytes (st=0x%08X); re-arming\n",
+               qi + 1, slot, (unsigned)r.BytesTransferred, (unsigned)r.Status);
+        return TargetIoRing{q, d, qi}.receive(slot, 1);
+    }
+    if (ctx >= data && ctx < data + kCapSlots) {
+        const int slot = (int)(ctx - data);
+        return st.io[qi][slot].used && targetIoComplete(q, d, st, qi, slot, r.Status);
+    }
+    if (ctx >= resp && ctx < resp + kCapSlots) {
+        st.io[qi][ctx - resp].replyPending = false;
+        return ndOk(r.Status);
+    }
+    return false;
 }
 
 static HRESULT acceptTargetQueue(Queue& queue, const nvmeof_rdma_accept_pd& reply) {
@@ -4385,9 +4428,12 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
                 // The whole I/O receive ring for THIS queue, before Accept: a host
                 // with a queue depth of 32 pipelines by design, and a capsule that
                 // arrives with no Receive posted is lost, not retried.
-                for (size_t i = 0; i < kCapSlots; i++) {
-                    if (!nq.postReceive(dev.region(kIoCapOff + (size_t)qi * kIoCapStride + i * 64),
-                                        64, CTX_IO_CAP(qi, i))) break;
+                if (!TargetIoRing{nq, dev, qi}.receive(0, kCapSlots)) {
+                    printf("  [conn] I/O queue %d could not arm its receive ring; rejecting\n", qi + 1);
+                    nq.conn->Reject(nullptr, 0);
+                    ioDead[qi] = true;
+                    if (qi == ioNextToAccept) ioNextToAccept++;
+                    continue;
                 }
                 // The I/O accept carries the SAME reply private data as the admin
                 // one.  Accepting with none (nullptr, 0) is what this target used to
@@ -4413,56 +4459,14 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
         }
 
         bool didWork = false;
-        // Capsules whose completions arrived while a data transfer was in flight.
-        // They are processed here, one per loop turn, so that handling one may
-        // queue another without recursing.
-        if (st.pendingCount > 0) {
-            int slot = st.pending[0];
-            for (int i = 1; i < st.pendingCount; i++) st.pending[i - 1] = st.pending[i];
-            st.pendingCount--;
-            didWork = true;
-            if (!adminDead && !targetAdmin(admin, dev, st, slot)) break;
-            // No break on `disabledByHost`: see the CC.EN=0 note in targetAdmin.  A
-            // target that stops answering here turns every controller reset into a
-            // 60-second host stall, and a `nvme disconnect` into the same.
-            if (st.disabledByHost && !st.disableNoted) {
-                st.disableNoted = true;
-                printf("  [admin] controller disabled; answering until the host's queue pairs go away\n");
-            }
-        }
         bool stop = false;
         for (int qi = 0; qi < (int)kMaxIoQueues && !stop; qi++) {
             if (!ioConnected[qi] || ioDead[qi]) continue;
             ND2_RESULT r = {};
             // Time individual provider completions in diagnostic mode.
             if (!io[qi].poll(&r, !g_nvmeTiming)) continue;
-            uintptr_t ictx    = (uintptr_t)r.RequestContext;
-            uintptr_t capBase = CTX_IO_CAP_BASE + (uintptr_t)qi * kCapSlots;
-            uintptr_t datBase = CTX_DATA_BASE   + (uintptr_t)qi * kCapSlots;
-            if (ictx >= capBase && ictx < capBase + kCapSlots) {
-                int slot = (int)(ictx - capBase);
-                if (ndOk(r.Status) && r.BytesTransferred == 64) {
-                    didWork = true;
-                    if (!targetIo(io[qi], dev, st, qi, slot)) stop = true;
-                } else if (r.Status == ND_CANCELED) {
-                    printf("  [io] q%d slot %d: ND_CANCELED; that queue pair is dead\n", qi + 1, slot);
-                    ioDead[qi] = true;
-                } else {
-                    printf("  [io] q%d slot %d did not deliver a capsule (st=0x%08X); re-arming it\n",
-                           qi + 1, slot, (unsigned)r.Status);
-                    io[qi].postReceive(dev.region(kIoCapOff + (size_t)qi * kIoCapStride +
-                                                  (size_t)slot * 64),
-                                       64, CTX_IO_CAP(qi, slot));
-                }
-            } else if (ictx >= datBase && ictx < datBase + kCapSlots) {
-                int slot = (int)(ictx - datBase);
-                if (st.io[qi][slot].used) {
-                    didWork = true;
-                    if (!targetIoComplete(io[qi], dev, st, qi, slot, r.Status)) stop = true;
-                }
-            } else {
-                didWork = true;   // a completion for a response send
-            }
+            didWork = true;
+            if (!dispatchTargetIo(io[qi], dev, st, qi, r, ioDead[qi])) stop = true;
         }
         if (stop) break;
         if (!adminDead) {
@@ -4474,7 +4478,7 @@ static int runTarget(const char* ip, uint16_t port, int maxControllers) {
                     if (ndOk(r.Status) && r.BytesTransferred == 64) {
                         didWork = true;
                         if (!targetAdmin(admin, dev, st, slot)) break;
-                        // No break on `disabledByHost` - see the CC.EN=0 note above.
+                        // No break on `disabledByHost` - see the CC.EN=0 handling in targetAdmin.
                         if (st.disabledByHost && !st.disableNoted) {
                             st.disableNoted = true;
                             printf("  [admin] controller disabled; answering until the host's queue pairs go away\n");

@@ -105,6 +105,14 @@ impl Status {
             | 1
             | (if self.dnr { 0x8000 } else { 0 })
     }
+
+    pub(crate) fn completion(self, cid: u16, result: u64) -> [u8; 16] {
+        let mut cqe = [0; 16];
+        cqe[..8].copy_from_slice(&result.to_le_bytes());
+        cqe[12..14].copy_from_slice(&cid.to_le_bytes());
+        cqe[14..].copy_from_slice(&self.encode().to_le_bytes());
+        cqe
+    }
 }
 
 /// Whether a command moves data, and in which direction.  The transport uses

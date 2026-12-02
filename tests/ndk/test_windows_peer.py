@@ -3,6 +3,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import argparse
+import hashlib
 import socket
 import struct
 import subprocess
@@ -49,7 +50,26 @@ class Queue:
         return result, receive(self.sock, read) if not expected else b""
 
 
-def exercise(exe, image, size):
+def check_bulk(io, image, size):
+    chunk = 65536
+    source = hashlib.sha256()
+    for offset in range(0, size, chunk):
+        data = hashlib.shake_256(offset.to_bytes(8, "little")).digest(chunk)
+        source.update(data)
+        io.command(1, 1, offset // 512, chunk // 512 - 1, data=data)
+    io.command(0, 1)
+    disk = hashlib.sha256()
+    with image.open("rb") as backing:
+        for data in iter(lambda: backing.read(1 << 20), b""):
+            disk.update(data)
+    readback = hashlib.sha256()
+    for offset in range(0, size, chunk):
+        readback.update(io.command(2, 1, offset // 512, chunk // 512 - 1, read=chunk)[1])
+    assert source.digest() == disk.digest() == readback.digest()
+    print(f"PASS {size} bytes: input, flushed image and readback SHA-256 {source.hexdigest()}")
+
+
+def exercise(exe, image, size, bulk=False):
     with image.open("xb") as f:
         f.truncate(size)
     with socket.socket() as probe:
@@ -111,6 +131,8 @@ def exercise(exe, image, size):
                     if size > 48*1024**2:
                         # Declared block count exceeds both the SGL and transfer limit.
                         io.command(2, 1, 0, 256, read=512, expected=4)
+                    if bulk:
+                        check_bulk(io, image, size)
         finally:
             p.terminate()
             p.wait(timeout=5)
@@ -120,7 +142,11 @@ def exercise(exe, image, size):
 if __name__ == "__main__":
     args = argparse.ArgumentParser()
     args.add_argument("f5_interop", type=Path)
-    exe = args.parse_args().f5_interop.resolve(strict=True)
+    args.add_argument("--bulk", action="store_true", help="Also write and verify a full 128 MiB image")
+    options = args.parse_args()
+    exe = options.f5_interop.resolve(strict=True)
     with TemporaryDirectory() as tmp:
         for size in (2*1024**2, 64*1024**2):
             exercise(exe, Path(tmp) / f"{size}.img", size)
+        if options.bulk:
+            exercise(exe, Path(tmp) / "bulk.img", 128 * 1024**2, bulk=True)

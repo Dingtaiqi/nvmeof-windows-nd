@@ -81,7 +81,7 @@ The StorPort RAM fixture exercises NTFS and completion-error recovery in a test-
 
 ## Rust file target / Rust 文件目标端
 
-The Windows-only Rust fixture uses one admin queue and one I/O queue over an IPv4 loopback stream. It opens the same file images as F5 and preserves the namespace UUID for an existing valid image. The optional F5 build uses the Rust image backend for its file operations and retains the NetworkDirect queue and command implementation in C++. Rust 模拟目标端只能从本机 IPv4 回环访问。可选的 F5 构建用 Rust 读写镜像，NetworkDirect 队列和命令处理仍由 C++ 负责。
+The standalone Windows Rust fixture uses one admin queue and one I/O queue over IPv4 loopback. It opens F5 images and preserves their namespace UUID. In the native F5 build selected by `-RustFileBackend`, Rust posts the target I/O receive ring, submits one-sided transfers, encodes NVMe completions and sends replies. C++ owns the registered memory, queue pairs and completion dispatcher. [Rust target queue](rust/f5-target/src/io_ring.rs)
 
 Run from the repository root on x64 Windows with Rust MSVC and the F5 build prerequisites. The two Python tests use temporary images. 以下命令在 x64 Windows 仓库根目录运行，两个 Python 测试只使用临时镜像。[F5 build prerequisites](README.md#build-the-windows-drivers)
 
@@ -92,10 +92,13 @@ python tests/ndk/test_windows_peer.py $rustPeer
 .\src\run_f5.ps1 -BuildOnly -NetworkDirectSdk 'C:\sdk\NetworkDirect'
 python tests/ndk/test_rust_peer.py $rustPeer --compare src/f5_interop.exe
 .\src\run_f5.ps1 -BuildOnly -RustFileBackend -NetworkDirectSdk 'C:\sdk\NetworkDirect'
-python tests/ndk/test_windows_peer.py src/f5_interop_rust_file.exe
+.\src\f5_interop_rust_file.exe -simconnect
+python tests/ndk/test_windows_peer.py src/f5_interop_rust_file.exe --bulk
 ```
 
-The 2 MiB and 64 MiB software regressions passed against both Rust-backed targets. Additional testing verified read/write above 2 TiB, FUA readback from the backing file, adjacent sectors, disk identity across restart and rejection of stale queue connections in the standalone Rust target. The optional F5 build linked NetworkDirect 2.0.1 and passed the [physical adapter test](#physical-rdma-acceptance--物理-rdma-验收). 两种 Rust 后端都通过了软件回环测试，可选 F5 构建也通过了物理网卡测试。
+On December 2, 2026, the in-process provider exercised four 32-slot queues in both native F5 builds. All four used the same command IDs and distinct 64 KiB data blocks. The test also interleaves a DSM range list with reads, reuses a response slot with a local SEND outstanding, and rejects a partially posted receive ring. A separate single-queue file test wrote 128 MiB to each target in 64 KiB chunks and issued Flush. The input, independently opened image and initiator readback all had SHA-256 `63cf5259051ea576078c8926cc8f541c0faa976c2cfee972991b5f68affe2777`. Hardware acceptance of the new queue submission code is pending. The November measurements below cover the earlier Rust file backend with C++ queue submission. [Physical adapter measurements](#physical-rdma-acceptance--物理-rdma-验收)
+
+12 月 2 日，两种 F5 构建各通过 12 轮四队列、每队列 32 个在途命令的软件回归。单队列文件测试分别写入 128 MiB，刷盘后独立读取镜像，并校验发起端读回的数据。两种构建也在稀疏镜像的 LBA `4294969344` 处完成 4 KiB FUA 写入，直接读取镜像验证了数据和前后相邻扇区，再通过 NVMe 读回核对。
 
 ### Windows StorPort guest verification / Windows 内核测试
 

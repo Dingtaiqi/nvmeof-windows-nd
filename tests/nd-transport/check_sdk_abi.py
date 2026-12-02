@@ -103,6 +103,12 @@ def check_live(sdk, directory, program):
     compare_inventory(oracle, json.loads(report))
 
 def check_f5(sdk, directory, library):
+    cq = Path(__file__).resolve().parents[2] / "src/rdma_cq_selftest.cpp"
+    subprocess.run(["cl", "/nologo", "/W4", "/WX", "/O2", "/MT", "/std:c++17", "/EHsc",
+                    f"/I{sdk / 'include'}", str(cq), "/Fecq-test.exe", "/link",
+                    f"/LIBPATH:{sdk / 'lib/x64'}", "ndutil.lib", "ws2_32.lib"],
+                   cwd=directory, check=True)
+    subprocess.run([str(directory / "cq-test.exe")], cwd=directory, timeout=30, check=True)
     source = Path(__file__).with_name("f5_registration.c").resolve()
     subprocess.run(["cl", "/nologo", "/W4", "/WX", "/O2", "/MT", "/std:c11",
                     f"/I{sdk / 'include'}", str(source), "/Fef5-registration.exe", "/link",

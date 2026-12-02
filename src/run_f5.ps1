@@ -18,9 +18,8 @@ param(
     # lives here and nowhere else: a second copy in another script is a second thing
     # to keep in step, and the one that drifts is the one that is not being run.
     [switch]$BuildOnly,
-    # Opt-in namespace file backend: build (only) f5_interop_rust_file.exe with
-    # F5_RUST_FILE_BACKEND and the Rust staticlib.  This never runs the suite and
-    # selects the file backend independently of the shared Rust adapter check.
+    # Build f5_interop_rust_file.exe with the Rust namespace backend and native
+    # target I/O queue submission. Both builds share the Rust adapter check.
     [switch]$RustFileBackend,
     # DH-HMAC-CHAP: make our TARGET require authentication from the host, using this
     # "DHHC-1:.." key.  Empty means the target accepts a host without auth, which is
