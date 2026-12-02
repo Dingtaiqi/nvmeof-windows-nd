@@ -100,6 +100,8 @@ On December 2, 2026, the in-process provider exercised four 32-slot queues in bo
 
 12 月 2 日，两种 F5 构建各通过 12 轮四队列、每队列 32 个在途命令的软件回归。单队列文件测试分别写入 128 MiB，刷盘后独立读取镜像，并校验发起端读回的数据。两种构建也在稀疏镜像的 LBA `4294969344` 处完成 4 KiB FUA 写入，直接读取镜像验证了数据和前后相邻扇区，再通过 NVMe 读回核对。同日，ConnectX-3 Pro 的双口线缆回环验证了 Rust 队列提交、四队列并发及写入中断后重新建连。[物理验收与逐轮数据](evidence/f5-rust-queue-connectx3-2026-12-02.md)
 
+Repeated discovery and I/O sessions on one physical listener now have an opt-in hardware regression. It checks queue use, payloads and the controller count after idle shutdown. [Session soak and recovery results / 长测与恢复结果](evidence/f5-stability-connectx3-2026-12-02.md)
+
 ### Windows StorPort guest verification / Windows 内核测试
 
 On 2026-11-29 a Windows Server 2025 guest on PVE used the test-signed StorPort driver with the software NDK provider fixture. It connected to the standalone Rust peer through the guest's IPv4 loopback. The ordinary dynamic Rust build failed to start on the clean guest without the Visual C++ runtime, so the tested executable used a static MSVC runtime.
